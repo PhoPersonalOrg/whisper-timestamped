@@ -183,7 +183,9 @@ class LiveWhisperTranscriptionAppMixin:
             word_timestamps=True,
             no_speech_threshold=0.6,
             logprob_threshold=-1.0,
-            temperature=0.0
+            temperature=0.0,
+            # hotwords / initial_prompt / emission_corrector: inject from the app
+            # (e.g. PhoLog domain_vocabulary) — no domain defaults in this package.
         )
 
 

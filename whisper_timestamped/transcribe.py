@@ -119,6 +119,8 @@ def transcribe_timestamped(
     fp16=None,
     condition_on_previous_text=True,
     initial_prompt=None,
+    hotwords=None,
+    result_corrector=None,
     suppress_tokens="-1",
     sample_len=None,
     verbose=False,
@@ -284,7 +286,10 @@ def transcribe_timestamped(
             crisper_mode=crisper_mode,
             remove_punctuation_from_words=remove_punctuation_from_words,
             verbose=verbose,
+            hotwords=hotwords,
         )
+        if result_corrector is not None:
+            transcription = result_corrector(transcription)
         if convert_timestamps is not None:
             for segment in transcription["segments"]:
                 for word in segment.get("words", []):

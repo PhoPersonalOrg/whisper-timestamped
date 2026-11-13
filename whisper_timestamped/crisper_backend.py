@@ -8,7 +8,7 @@ Uses CTranslate2 on Linux/WSL2 when the CrisperWhisper fork is installed
 
 from __future__ import annotations
 
-from typing import Any, Optional, Union
+from typing import Any, List, Optional, Union
 
 import numpy as np
 
@@ -267,6 +267,7 @@ def transcribe_crisper(
     crisper_mode: str = "verbatim",
     remove_punctuation_from_words: bool = False,
     verbose: bool = False,
+    hotwords: Optional[List[str]] = None,
     **_ignored,
 ) -> dict:
     """Run CrisperWhisper and return a whisper-timestamped-compatible dict."""
@@ -284,6 +285,8 @@ def transcribe_crisper(
         longform_strategy="continuation",
         verbose=verbose,
     )
+    if hotwords:
+        kw["hotwords"] = [w for w in hotwords if w and str(w).strip()]
     if model.runtime == "ct2":
         kw["speculative_decoding"] = True
     if isinstance(audio_in, np.ndarray) and sr is not None:

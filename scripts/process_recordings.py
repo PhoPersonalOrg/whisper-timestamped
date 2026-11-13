@@ -342,6 +342,9 @@ def process_recordings(
     on_file_skip: Optional[Callable] = None,
     on_file_error: Optional[Callable] = None,
     on_progress: Optional[Callable] = None,
+    hotwords: Optional[List[str]] = None,
+    initial_prompt: Optional[str] = None,
+    result_corrector: Optional[Callable] = None,
 ):
     has_filelist = filelist_csv is not None
     has_dir = recordings_dir is not None
@@ -507,6 +510,8 @@ def process_recordings(
         "vad": "silero",
         "remove_empty_words": True,
         "device": device,
+        "hotwords": hotwords,
+        "initial_prompt": initial_prompt,
     }
 
     output_files: dict = {}
@@ -617,8 +622,13 @@ def process_recordings(
                         vad="silero",
                         remove_empty_words=True,
                         crisper_mode=crisper_mode,
+                        hotwords=hotwords,
+                        initial_prompt=initial_prompt,
                     )
                 ## END with audio_progress_hook....
+
+                if result_corrector is not None:
+                    result = result_corrector(result)
 
                 if first_file_timed:
                     print(f"  First file transcribe: {time.perf_counter() - t0_transcribe:.1f}s")

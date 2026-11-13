@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Deque, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -61,6 +61,9 @@ class LiveConfig:
     no_speech_threshold: float = 0.6
     logprob_threshold: float = -1.0
     temperature: float = 0.0
+    hotwords: Optional[List[str]] = None
+    initial_prompt: Optional[str] = None
+    emission_corrector: Optional[Callable[[Dict], Dict]] = None
 
 
 class RingBuffer:
@@ -218,30 +221,49 @@ class LiveTranscriber:
 
             # Run inference on the window tail
             # We want word timestamps for robust dedup
+            transcribe_kwargs = dict(
+                language=self.cfg.language,
+                beam_size=self.cfg.beam_size,
+                vad_filter=self.cfg.vad_filter,
+                temperature=self.cfg.temperature,
+                word_timestamps=self.cfg.word_timestamps,
+                no_speech_threshold=self.cfg.no_speech_threshold,
+                condition_on_previous_text=True,
+            )
+            if self.cfg.initial_prompt:
+                transcribe_kwargs["initial_prompt"] = self.cfg.initial_prompt
+            if self.cfg.hotwords:
+                # faster-whisper accepts a space-joined string in recent versions
+                transcribe_kwargs["hotwords"] = " ".join(self.cfg.hotwords)
+
             try:
-                segments, info = self.model.transcribe(
-                    audio,
-                    language=self.cfg.language,
-                    beam_size=self.cfg.beam_size,
-                    vad_filter=self.cfg.vad_filter,
-                    temperature=self.cfg.temperature,
-                    word_timestamps=self.cfg.word_timestamps,
-                    no_speech_threshold=self.cfg.no_speech_threshold,
-                    condition_on_previous_text=True,
-                )
-            except TypeError as e:
+                segments, info = self.model.transcribe(audio, **transcribe_kwargs)
+            except TypeError:
                 # Fallback for older faster-whisper versions that don't support some kwargs
-                try:
-                    segments, info = self.model.transcribe(
-                        audio,
-                        language=self.cfg.language,
-                        beam_size=self.cfg.beam_size,
-                        vad_filter=self.cfg.vad_filter,
-                        temperature=self.cfg.temperature,
-                        word_timestamps=self.cfg.word_timestamps,
-                    )
-                except Exception:
-                    continue
+                for drop_key in (
+                    "hotwords",
+                    "initial_prompt",
+                    "condition_on_previous_text",
+                    "no_speech_threshold",
+                ):
+                    transcribe_kwargs.pop(drop_key, None)
+                    try:
+                        segments, info = self.model.transcribe(audio, **transcribe_kwargs)
+                        break
+                    except TypeError:
+                        continue
+                else:
+                    try:
+                        segments, info = self.model.transcribe(
+                            audio,
+                            language=self.cfg.language,
+                            beam_size=self.cfg.beam_size,
+                            vad_filter=self.cfg.vad_filter,
+                            temperature=self.cfg.temperature,
+                            word_timestamps=self.cfg.word_timestamps,
+                        )
+                    except Exception:
+                        continue
             except Exception:
                 continue
 
@@ -290,6 +312,8 @@ class LiveTranscriber:
                     "absolute_end": abs_end,
                     "words": new_words,
                 }
+                if self.cfg.emission_corrector is not None:
+                    emission = self.cfg.emission_corrector(emission)
                 new_emissions.append(emission)
                 self._last_emitted_time = max_new_end
 

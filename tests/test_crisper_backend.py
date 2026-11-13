@@ -6,6 +6,7 @@ from unittest import mock
 from whisper_timestamped.crisper_backend import (
     map_crisper_result,
     resolve_crisper_runtime,
+    transcribe_crisper,
     validate_crisper_model_name,
 )
 from whisper_timestamped.crisperwhisper.result import (
@@ -110,6 +111,61 @@ class TestCrisperBackendMapper(unittest.TestCase):
             self.assertEqual(resolve_crisper_runtime("auto"), "ct2")
             self.assertEqual(resolve_crisper_runtime("ct2"), "ct2")
             self.assertEqual(resolve_crisper_runtime("transformers"), "transformers")
+
+
+class TestTranscribeCrisperHotwordsForwarding(unittest.TestCase):
+    def test_transcribe_crisper_forwards_hotwords(self):
+        captured = {}
+
+        class FakeInner:
+            def transcribe(self, audio, **kw):
+                captured.update(kw)
+                return TranscriptionResult(
+                    text="hello",
+                    language="en",
+                    mode="verbatim",
+                    duration=1.0,
+                    processing_time=0.1,
+                    chunks=None,
+                    words=[WordTimestamp(word="hello", start=0.0, end=0.5)],
+                )
+
+        wrapper = mock.Mock()
+        wrapper.runtime = "transformers"
+        wrapper.model = FakeInner()
+
+        out = transcribe_crisper(
+            wrapper,
+            "dummy.wav",
+            language="en",
+            crisper_mode="verbatim",
+            hotwords=["EEG", "AMPH"],
+        )
+        self.assertEqual(captured.get("hotwords"), ["EEG", "AMPH"])
+        self.assertEqual(out["text"], "hello")
+
+    def test_transcribe_crisper_omits_empty_hotwords(self):
+        captured = {}
+
+        class FakeInner:
+            def transcribe(self, audio, **kw):
+                captured.update(kw)
+                return TranscriptionResult(
+                    text="hi",
+                    language="en",
+                    mode="verbatim",
+                    duration=0.5,
+                    processing_time=0.05,
+                    chunks=None,
+                    words=[WordTimestamp(word="hi", start=0.0, end=0.2)],
+                )
+
+        wrapper = mock.Mock()
+        wrapper.runtime = "transformers"
+        wrapper.model = FakeInner()
+
+        transcribe_crisper(wrapper, "dummy.wav", hotwords=[])
+        self.assertNotIn("hotwords", captured)
 
 
 if __name__ == "__main__":
