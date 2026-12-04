@@ -33,6 +33,7 @@ from scripts.transcribe_queue import (
     coerce_row_index,
     job_loop_action,
 )
+from scripts.strip_repetition_loops import strip_trailing_repetition_loops
 
 
 DEFAULT_FORMAT = "ios_whisper_app"
@@ -626,6 +627,15 @@ def process_recordings(
                         initial_prompt=initial_prompt,
                     )
                 ## END with audio_progress_hook....
+
+                result, strip_info = strip_trailing_repetition_loops(result)
+                if strip_info.changed:
+                    print(
+                        f"  ~ Stripped trailing repetition loop: removed "
+                        f"{strip_info.removed} segments "
+                        f"(kept {strip_info.kept_reps}× {strip_info.phrase!r})"
+                    )
+                ## END if strip_info.changed....
 
                 if result_corrector is not None:
                     result = result_corrector(result)
