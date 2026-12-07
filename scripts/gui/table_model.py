@@ -3,14 +3,14 @@
 Provides:
 - RecordingTableModel  — the core data model
 - RecordingFilterProxy — QSortFilterProxyModel with text / format / status filters
-- load_format_csv / merge_format_csvs — CSV loading helpers
+- load_format_csv / merge_format_csvs / merge_source_csvs — CSV loading helpers
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import pandas as pd
 from PyQt6.QtCore import (
@@ -183,7 +183,7 @@ def load_format_csv(csv_path: Path, format_id: str) -> pd.DataFrame:
 
 
 def merge_format_csvs(csv_paths: Dict[str, Path]) -> pd.DataFrame:
-    """Merge multiple format CSVs into one DataFrame for the table."""
+    """Merge CSVs keyed by format_id (legacy). Prefer ``merge_source_csvs``."""
     frames: List[pd.DataFrame] = []
     for format_id, csv_path in csv_paths.items():
         if csv_path.is_file():
@@ -194,6 +194,31 @@ def merge_format_csvs(csv_paths: Dict[str, Path]) -> pd.DataFrame:
         return pd.DataFrame()
     merged = pd.concat(frames, ignore_index=True)
     return merged
+
+
+def merge_source_csvs(entries: Iterable[tuple]) -> pd.DataFrame:
+    """
+    Merge per-source filelists.
+
+    *entries* items are ``(source_id, format_id, csv_path)`` or
+    ``(format_id, csv_path)`` (legacy 2-tuple).
+    """
+    frames: List[pd.DataFrame] = []
+    for entry in entries:
+        if len(entry) == 3:
+            _source_id, format_id, csv_path = entry
+        elif len(entry) == 2:
+            format_id, csv_path = entry
+        else:
+            continue
+        path = Path(csv_path)
+        if path.is_file():
+            frames.append(load_format_csv(path, str(format_id)))
+    ## END for entry in entries....
+
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
 
 
 def compute_status(row: pd.Series) -> str:

@@ -203,6 +203,10 @@ class TestWatchIdlePrefs(unittest.TestCase):
             "watch_low_priority": False,
             "hidden_columns": [],
             "loaded_csvs": {},
+            "sources": {},
+            "config_last_path": "",
+            "config_name": "",
+            "browse_config_dir": "",
         }
         with tempfile.TemporaryDirectory() as tmp:
             ini = Path(tmp) / "prefs.ini"

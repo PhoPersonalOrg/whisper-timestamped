@@ -703,7 +703,24 @@ def main() -> None:
             "(created as needed); keepers stay in place"
         ),
     )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=(
+            "Scan all enabled sources in a *.arm.config JSON file "
+            "(multi-directory); writes csv_path back into the config"
+        ),
+    )
     args = parser.parse_args()
+
+    if args.config is not None:
+        from scripts.scan_from_config import main as scan_config_main
+
+        raise SystemExit(
+            scan_config_main([str(args.config), "--write-back"])
+        )
+    ## END if args.config....
 
     audio_dir_for_detect = args.audio_dir or DEFAULT_AUDIO_DIR
     fmt = _resolve_cli_format(args.format_id, audio_dir_for_detect)

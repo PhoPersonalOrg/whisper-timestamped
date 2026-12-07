@@ -29,15 +29,25 @@ class ScanWorker(QThread):
     """Discover audio files, probe metadata, flag duplicates — off the GUI thread."""
 
     progress = pyqtSignal(str)
-    finished = pyqtSignal(str, object)  # (format_id, csv_path)
+    finished = pyqtSignal(str, str, object)  # (source_id, format_id, csv_path)
     error = pyqtSignal(str)
 
-    def __init__(self, audio_dir: Path, fmt: RecordingsFormat, tz_name: str, csv_path: Path, parent=None) -> None:
+    def __init__(
+        self,
+        audio_dir: Path,
+        fmt: RecordingsFormat,
+        tz_name: str,
+        csv_path: Path,
+        parent=None,
+        *,
+        source_id: str = "",
+    ) -> None:
         super().__init__(parent)
         self.audio_dir = audio_dir
         self.fmt = fmt
         self.tz_name = tz_name
         self.csv_path = csv_path
+        self.source_id = source_id or fmt.id
 
 
     def run(self) -> None:
@@ -50,6 +60,8 @@ class ScanWorker(QThread):
                     previous_df = None
                 ## END try read previous CSV....
             ## END if self.csv_path.is_file()....
+
+            self.csv_path.parent.mkdir(parents=True, exist_ok=True)
 
             # Step 1: Build filelist CSV from the audio directory
             self.progress.emit(f"Scanning {self.audio_dir.name} ({self.fmt.id})…")
@@ -86,7 +98,7 @@ class ScanWorker(QThread):
                 f"{duration_ok} durations, {dup_groups} duplicate groups ({dup_rows} rows)"
             )
             self.progress.emit(summary)
-            self.finished.emit(self.fmt.id, self.csv_path)
+            self.finished.emit(self.source_id, self.fmt.id, self.csv_path)
 
         except Exception as exc:
             self.error.emit(f"Scan failed: {exc}")

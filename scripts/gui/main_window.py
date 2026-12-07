@@ -58,6 +58,7 @@ from scripts.gui.dialogs import (
     TranscribeConfigDialog,
 )
 from scripts.gui.settings_dialog import SettingsDialog, alt_held
+from scripts.gui.sources_dialog import SourcesDialog
 from scripts.gui.folder_watch import FolderWatchWorker
 from scripts.gui.discover_worker import DiscoverTranscriptsWorker
 from scripts.gui.idle import (
@@ -77,8 +78,22 @@ from scripts.gui.table_model import (
     DISPLAY_COLUMNS,
     RecordingFilterProxy,
     RecordingTableModel,
-    load_format_csv,
-    merge_format_csvs,
+    merge_source_csvs,
+)
+from whisper_timestamped.app_config import (
+    CONFIG_FILE_FILTER,
+    DEFAULT_TIMEZONE,
+    SourceSpec,
+    app_config_from_sources,
+    default_csv_path_for_source,
+    ensure_unique_source_id,
+    find_source_id_by_audio_dir,
+    load_app_config,
+    save_app_config,
+    sources_to_loaded_csv_entries,
+    sources_to_watch_folders,
+    upsert_source,
+    validate_sources,
 )
 from scripts.gui.transcript_format import (
     TranscriptDoc,
@@ -141,10 +156,14 @@ class MainWindow(QMainWindow):
         self._waveform_source: Optional[Path] = None
         self._player_position: float = 0.0
         self._scan_worker: Optional[ScanWorker] = None
+        self._scan_queue: List[str] = []
         self._transcribe_worker: Optional[TranscribeWorker] = None
         self._discover_worker: Optional[DiscoverTranscriptsWorker] = None
-        # Track loaded CSVs: format_id -> csv_path
-        self._loaded_csvs: Dict[str, Path] = {}
+        # Multi-directory sources: source_id -> SourceSpec (includes csv_path)
+        self._sources: Dict[str, SourceSpec] = {}
+        self._config_path: Optional[Path] = None
+        self._config_name: str = ""
+        self._config_dirty: bool = False
         self._prefs = load_prefs()
         self._playing_row: int = -1
         self._current_preview_row_data: Optional[pd.Series] = None
@@ -193,6 +212,29 @@ class MainWindow(QMainWindow):
 
     def _build_menu(self) -> None:
         menu = self.menuBar()
+
+        file_menu = menu.addMenu("File")
+        open_cfg = QAction("Open Config…", self)
+        open_cfg.setShortcut(QKeySequence("Ctrl+O"))
+        open_cfg.triggered.connect(self._on_open_config)
+        file_menu.addAction(open_cfg)
+        save_cfg = QAction("Save Config", self)
+        save_cfg.setShortcut(QKeySequence("Ctrl+S"))
+        save_cfg.triggered.connect(self._on_save_config)
+        file_menu.addAction(save_cfg)
+        save_cfg_as = QAction("Save Config As…", self)
+        save_cfg_as.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        save_cfg_as.triggered.connect(self._on_save_config_as)
+        file_menu.addAction(save_cfg_as)
+        file_menu.addSeparator()
+        edit_sources = QAction("Edit Sources…", self)
+        edit_sources.triggered.connect(self._on_edit_sources)
+        file_menu.addAction(edit_sources)
+        scan_all = QAction("Scan All Sources", self)
+        scan_all.setShortcut(QKeySequence("Ctrl+Shift+R"))
+        scan_all.triggered.connect(self._on_scan_all_sources)
+        file_menu.addAction(scan_all)
+
         settings_menu = menu.addMenu("Settings")
         settings_action = QAction("Settings…", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -212,6 +254,15 @@ class MainWindow(QMainWindow):
         scan_btn.setObjectName("accentButton")
         scan_btn.clicked.connect(self._on_scan_clicked)
         toolbar.addWidget(scan_btn)
+
+        scan_all_btn = QPushButton("⟳ Scan All")
+        scan_all_btn.setToolTip("Scan every enabled source in the current config")
+        scan_all_btn.clicked.connect(self._on_scan_all_sources)
+        toolbar.addWidget(scan_all_btn)
+
+        open_cfg_btn = QPushButton("📄 Open Config")
+        open_cfg_btn.clicked.connect(self._on_open_config)
+        toolbar.addWidget(open_cfg_btn)
 
         # Load CSV button
         load_btn = QPushButton("📂 Load CSV")
@@ -515,24 +566,58 @@ class MainWindow(QMainWindow):
 
     def _restore_prefs(self) -> None:
         """Apply persisted paths: reload last filelists into the table."""
-        loaded = self._prefs.get("loaded_csvs") or {}
-        self._loaded_csvs = dict(loaded)
+        sources = self._prefs.get("sources") or {}
+        self._sources = dict(sources) if isinstance(sources, dict) else {}
+        last = str(self._prefs.get("config_last_path") or "").strip()
+        self._config_path = Path(last) if last else None
+        self._config_name = str(self._prefs.get("config_name") or "").strip()
+        self._config_dirty = False
         self._apply_hidden_columns()
-        if self._loaded_csvs:
+        self._update_window_title()
+        if any(s.csv_path and Path(s.csv_path).is_file() for s in self._sources.values()):
             self._reload_merged_data()
-            names = ", ".join(p.name for p in self._loaded_csvs.values())
+            names = ", ".join(
+                Path(s.csv_path).name
+                for s in self._sources.values()
+                if s.csv_path and Path(s.csv_path).is_file()
+            )
             self._status_label.setText(f"Restored {names}")
         else:
             self._status_label.setText(
-                "Ready — use Scan Audio Dir or Load CSV to get started"
+                "Ready — Open Config, Scan Audio Dir, or Load CSV to get started"
             )
 
 
     def _save_prefs(self) -> None:
         """Persist current path/filelist preferences."""
-        self._prefs["loaded_csvs"] = dict(self._loaded_csvs)
+        self._prefs["sources"] = dict(self._sources)
+        self._prefs["config_last_path"] = (
+            str(self._config_path) if self._config_path else ""
+        )
+        self._prefs["config_name"] = self._config_name
+        # Legacy mirror for older code paths / migration
+        self._prefs["loaded_csvs"] = {
+            spec.format_id: Path(spec.csv_path)
+            for spec in self._sources.values()
+            if spec.format_id and spec.csv_path
+        }
         self._prefs["hidden_columns"] = self._hidden_column_names()
         save_prefs(self._prefs)
+
+    def _mark_config_dirty(self) -> None:
+        self._config_dirty = True
+        self._update_window_title()
+
+    def _update_window_title(self) -> None:
+        base = "Audio Recording Manager"
+        label = self._config_name
+        if not label and self._config_path is not None:
+            label = self._config_path.name
+        if label:
+            dirty = " *" if self._config_dirty else ""
+            self.setWindowTitle(f"{base} — {label}{dirty}")
+        else:
+            self.setWindowTitle(base)
 
 
     # ── Tray / folder watch ──────────────────────────────────────────────────
@@ -706,13 +791,39 @@ class MainWindow(QMainWindow):
         except OSError:
             return None
         watch_root = self._watch_root_for(format_id, path)
-        if format_id in self._loaded_csvs:
-            csv_path = self._loaded_csvs[format_id]
+        source_id = find_source_id_by_audio_dir(self._sources, watch_root)
+        if source_id is None:
+            # Prefer a source whose audio_dir contains this file.
+            for sid, spec in self._sources.items():
+                if not spec.enabled or not spec.audio_dir:
+                    continue
+                if str(spec.format_id) != format_id:
+                    continue
+                try:
+                    path.resolve().relative_to(Path(spec.audio_dir).resolve())
+                    source_id = sid
+                    break
+                except (ValueError, OSError):
+                    continue
+            ## END for sid, spec....
+
+        ## END if source_id is None....
+
+        if source_id is not None and self._sources[source_id].csv_path:
+            csv_path = Path(self._sources[source_id].csv_path)
         else:
             csv_path = fmt.resolve_watch_filelist_csv(watch_root)
-            self._loaded_csvs[format_id] = csv_path
+            upsert_source(
+                self._sources,
+                audio_dir=watch_root,
+                format_id=format_id,
+                csv_path=csv_path,
+                timezone=tz,
+                source_id=source_id,
+            )
+            self._mark_config_dirty()
             self._save_prefs()
-        ## END if format_id in self._loaded_csvs....
+        ## END if source has csv....
 
         upsert_filelist_csv_row(csv_path, row, fmt.extra_filelist_columns)
         row["format_id"] = format_id
@@ -968,10 +1079,58 @@ class MainWindow(QMainWindow):
         self._prefs["scan_format_id"] = dlg.format_id()
         self._prefs["scan_timezone"] = tz
         self._prefs["scan_csv_path"] = str(csv_path)
+        spec = upsert_source(
+            self._sources,
+            audio_dir=audio_dir,
+            format_id=fmt.id,
+            timezone=tz,
+            csv_path=csv_path,
+        )
+        # Avoid colliding filelist paths when two sources share a format.
+        collision = any(
+            sid != spec.id and s.csv_path == str(csv_path)
+            for sid, s in self._sources.items()
+        )
+        if collision or not spec.csv_path:
+            csv_path = default_csv_path_for_source(spec, default_tz=tz)
+            spec.csv_path = str(csv_path)
+        self._mark_config_dirty()
         self._save_prefs()
 
+        self._scan_queue = []
+        self._start_scan_worker(spec)
+
+
+    def _start_scan_worker(self, spec: SourceSpec) -> None:
+        try:
+            fmt = get_format(spec.format_id)
+        except KeyError:
+            self._on_scan_error(f"Unknown format: {spec.format_id}")
+            self._drain_scan_queue()
+            return
+        audio_dir = Path(spec.audio_dir)
+        if not audio_dir.is_dir():
+            self._on_scan_error(f"Directory does not exist: {audio_dir}")
+            self._drain_scan_queue()
+            return
+        tz = spec.resolved_timezone(
+            self._prefs.get("scan_timezone") or DEFAULT_TIMEZONE
+        )
+        csv_path = (
+            Path(spec.csv_path)
+            if spec.csv_path
+            else default_csv_path_for_source(spec, default_tz=tz)
+        )
+        spec.csv_path = str(csv_path)
         self._status_label.setText(f"Scanning {audio_dir.name}…")
-        self._scan_worker = ScanWorker(audio_dir, fmt, tz, csv_path, parent=self)
+        self._scan_worker = ScanWorker(
+            audio_dir,
+            fmt,
+            tz,
+            csv_path,
+            parent=self,
+            source_id=spec.id,
+        )
         self._scan_worker.progress.connect(
             lambda msg: self._status_label.setText(msg)
         )
@@ -980,18 +1139,54 @@ class MainWindow(QMainWindow):
         self._scan_worker.start()
 
 
-    def _on_scan_finished(self, format_id: str, csv_path: object) -> None:
+    def _on_scan_finished(self, source_id: str, format_id: str, csv_path: object) -> None:
         csv_path = Path(str(csv_path))
-        self._loaded_csvs[format_id] = csv_path
+        if source_id in self._sources:
+            self._sources[source_id].csv_path = str(csv_path)
+            self._sources[source_id].format_id = format_id
+        else:
+            upsert_source(
+                self._sources,
+                audio_dir="",
+                format_id=format_id,
+                csv_path=csv_path,
+                source_id=source_id,
+            )
         self._prefs["scan_csv_path"] = str(csv_path)
+        self._mark_config_dirty()
         self._save_prefs()
-        self._reload_merged_data()
-        self._status_label.setText(f"Scan complete — loaded {csv_path.name}")
+        if self._scan_queue:
+            self._status_label.setText(
+                f"Scan complete — {csv_path.name} ({len(self._scan_queue)} remaining)"
+            )
+            self._drain_scan_queue()
+        else:
+            self._reload_merged_data()
+            self._status_label.setText(f"Scan complete — loaded {csv_path.name}")
 
 
     def _on_scan_error(self, msg: str) -> None:
         self._status_label.setText(f"Scan error: {msg}")
         QMessageBox.critical(self, "Scan Error", msg)
+        # Continue remaining Scan All queue after an error.
+        if self._scan_queue:
+            self._drain_scan_queue()
+
+
+    def _drain_scan_queue(self) -> None:
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            return
+        while self._scan_queue:
+            sid = self._scan_queue.pop(0)
+            spec = self._sources.get(sid)
+            if spec is None or not spec.enabled or not spec.audio_dir:
+                continue
+            self._start_scan_worker(spec)
+            return
+        ## END while self._scan_queue....
+
+        self._reload_merged_data()
+        self._status_label.setText("Scan All complete")
 
 
     def _on_load_csv_clicked(self) -> None:
@@ -1006,11 +1201,29 @@ class MainWindow(QMainWindow):
             return
 
         csv_path = Path(path)
-        # Try to infer format_id from the CSV filename or content
         format_id = self._infer_format_id(csv_path)
 
-        self._loaded_csvs[format_id] = csv_path
+        # Reuse source that already points at this CSV, else new id from stem.
+        existing_id = None
+        for sid, spec in self._sources.items():
+            if spec.csv_path and Path(spec.csv_path) == csv_path:
+                existing_id = sid
+                break
+        ## END for....
+
+        sid = existing_id or ensure_unique_source_id(
+            csv_path.stem, self._sources.keys()
+        )
+        upsert_source(
+            self._sources,
+            audio_dir=self._sources[sid].audio_dir if existing_id else "",
+            format_id=format_id,
+            csv_path=csv_path,
+            source_id=sid,
+        )
+
         self._prefs["browse_load_csv_dir"] = str(csv_path.parent)
+        self._mark_config_dirty()
         self._save_prefs()
         self._reload_merged_data()
         self._status_label.setText(f"Loaded {csv_path.name} as {format_id}")
@@ -1033,9 +1246,218 @@ class MainWindow(QMainWindow):
         return "ios_whisper_app"
 
 
+    # ── Config / sources ─────────────────────────────────────────────────────
+
+    def _apply_loaded_config(
+        self,
+        config_path: Optional[Path],
+        sources: Dict[str, SourceSpec],
+        *,
+        name: str = "",
+        timezone: str = DEFAULT_TIMEZONE,
+        sync_watch: bool = True,
+    ) -> None:
+        """Replace the active source set and refresh the table."""
+        self._sources = dict(sources)
+        self._config_path = config_path
+        self._config_name = name or (
+            config_path.stem if config_path is not None else ""
+        )
+        if timezone:
+            self._prefs["scan_timezone"] = timezone
+        warnings = validate_sources(self._sources)
+        if sync_watch:
+            self._prefs["watch_folders"] = sources_to_watch_folders(self._sources)
+            self._restart_folder_watch()
+        self._config_dirty = False
+        self._save_prefs()
+        self._update_window_title()
+        self._reload_merged_data()
+        n_csv = sum(
+            1
+            for s in self._sources.values()
+            if s.csv_path and Path(s.csv_path).is_file()
+        )
+        msg = f"Loaded config with {len(self._sources)} source(s), {n_csv} CSV(s)"
+        if warnings:
+            msg += f" — {len(warnings)} warning(s)"
+            self._status_label.setText(msg)
+            QMessageBox.warning(
+                self,
+                "Config warnings",
+                "\n".join(warnings[:12])
+                + ("\n…" if len(warnings) > 12 else ""),
+            )
+        else:
+            self._status_label.setText(msg)
+
+
+    def _on_open_config(self) -> None:
+        start = (
+            self._prefs.get("browse_config_dir")
+            or (str(self._config_path.parent) if self._config_path else "")
+            or str(Path.home())
+        )
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Config",
+            start,
+            CONFIG_FILE_FILTER,
+        )
+        if not path:
+            return
+        config_path = Path(path)
+        try:
+            cfg = load_app_config(config_path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Open Config", str(exc))
+            return
+        self._prefs["browse_config_dir"] = str(config_path.parent)
+        self._apply_loaded_config(
+            config_path,
+            cfg.sources,
+            name=cfg.name,
+            timezone=cfg.timezone,
+            sync_watch=True,
+        )
+        missing = [
+            s.id
+            for s in cfg.enabled_sources()
+            if s.audio_dir and not (s.csv_path and Path(s.csv_path).is_file())
+        ]
+        if missing:
+            reply = QMessageBox.question(
+                self,
+                "Scan sources?",
+                (
+                    f"{len(missing)} enabled source(s) have no filelist CSV yet.\n"
+                    "Scan All now?"
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._on_scan_all_sources()
+
+
+    def _current_app_config(self):
+        return app_config_from_sources(
+            self._sources,
+            name=self._config_name,
+            timezone=self._prefs.get("scan_timezone") or DEFAULT_TIMEZONE,
+        )
+
+
+    def _on_save_config(self) -> None:
+        if self._config_path is None:
+            self._on_save_config_as()
+            return
+        try:
+            save_app_config(self._config_path, self._current_app_config())
+        except OSError as exc:
+            QMessageBox.critical(self, "Save Config", str(exc))
+            return
+        self._config_dirty = False
+        self._save_prefs()
+        self._update_window_title()
+        self._status_label.setText(f"Saved {self._config_path.name}")
+
+
+    def _on_save_config_as(self) -> None:
+        start = (
+            str(self._config_path)
+            if self._config_path is not None
+            else (
+                self._prefs.get("browse_config_dir")
+                or str(Path.home() / "sources.arm.config")
+            )
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Config As",
+            start,
+            CONFIG_FILE_FILTER,
+        )
+        if not path:
+            return
+        config_path = Path(path)
+        if config_path.suffix.lower() not in (".config", ".json"):
+            config_path = config_path.with_suffix(".arm.config")
+        elif not str(config_path).lower().endswith(".arm.config") and config_path.suffix.lower() == ".config":
+            # keep .config as-is
+            pass
+        try:
+            save_app_config(config_path, self._current_app_config())
+        except OSError as exc:
+            QMessageBox.critical(self, "Save Config", str(exc))
+            return
+        self._config_path = config_path
+        if not self._config_name:
+            self._config_name = config_path.stem
+        self._prefs["browse_config_dir"] = str(config_path.parent)
+        self._config_dirty = False
+        self._save_prefs()
+        self._update_window_title()
+        self._status_label.setText(f"Saved {config_path.name}")
+
+
+    def _on_edit_sources(self) -> None:
+        dlg = SourcesDialog(
+            self._sources,
+            config_name=self._config_name,
+            timezone=self._prefs.get("scan_timezone") or DEFAULT_TIMEZONE,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._sources = dlg.sources()
+        self._config_name = dlg.config_name()
+        self._prefs["scan_timezone"] = dlg.timezone()
+        self._prefs["watch_folders"] = sources_to_watch_folders(self._sources)
+        self._restart_folder_watch()
+        self._mark_config_dirty()
+        self._save_prefs()
+        self._reload_merged_data()
+        self._status_label.setText(f"Updated {len(self._sources)} source(s)")
+
+
+    def _on_scan_all_sources(self) -> None:
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            QMessageBox.information(
+                self, "Scan All", "A scan is already in progress."
+            )
+            return
+        queue = [
+            sid
+            for sid, spec in self._sources.items()
+            if spec.enabled and (spec.audio_dir or "").strip()
+        ]
+        if not queue:
+            QMessageBox.information(
+                self,
+                "Scan All",
+                "No enabled sources with an audio directory.\n"
+                "Use File → Edit Sources… or Scan Audio Dir first.",
+            )
+            return
+        self._scan_queue = queue
+        self._status_label.setText(f"Scan All: {len(queue)} source(s)…")
+        self._drain_scan_queue()
+
+
+    def _restart_folder_watch(self) -> None:
+        """Apply updated watch_folders to the running watcher (or start it)."""
+        if self._prefs.get("watch_enabled", True):
+            self._start_folder_watch()
+        elif self._watch_worker is not None and self._watch_worker.isRunning():
+            self._watch_worker.set_folders([])
+        ## END if watch_enabled....
+
+
     def _reload_merged_data(self) -> None:
         """Re-merge all loaded CSVs and update the table model."""
-        df = merge_format_csvs(self._loaded_csvs)
+        entries = sources_to_loaded_csv_entries(self._sources, enabled_only=True)
+        df = merge_source_csvs(entries)
         self._model.set_dataframe(df)
         self._sort_table_by_created_newest_first()
 

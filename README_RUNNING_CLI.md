@@ -44,6 +44,45 @@ uv run python scripts/process_recordings.py \
 
 Provide **at most one** of `--filelist` or `--recordings_dir`. When neither is set, the format’s default input mode is used (filelist formats pick the newest matching CSV by mtime).
 
+## Multi-directory `.arm.config`
+
+`.arm` means **Audio Recording Manager** (the GUI app), not ARM hardware/CPU. Files named `*.arm.config` are portable JSON source-set configs for that app.
+
+Index several recordings folders (different formats or the same format) via a portable JSON config:
+
+```json
+{
+  "version": 1,
+  "name": "Phone + LSL raw",
+  "timezone": "America/Los_Angeles",
+  "sources": [
+    {
+      "id": "whisper_active",
+      "audio_dir": "H:/backups/2026-09-21_iPhone15Pro/WhisperApp/Audio/ACTIVE",
+      "format_id": "ios_whisper_app",
+      "enabled": true
+    },
+    {
+      "id": "pholog_raw",
+      "audio_dir": "E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/raw_audio",
+      "format_id": "ios_whisper_app",
+      "enabled": true
+    }
+  ]
+}
+```
+
+```bash
+## Scan every enabled source (writes per-source filelist CSVs)
+uv run python scripts/scan_from_config.py path/to/sources.arm.config --write-back
+
+## Same via extract_m4a_creation_times
+uv run python scripts/iOSWhisperAppHelpers/extract_m4a_creation_times.py \
+  --config path/to/sources.arm.config
+```
+
+In the GUI: **File → Open Config…** (loads/replaces the source set), then **Scan All Sources** if CSVs are missing. **File → Save Config** / **Edit Sources…** update the same file. Opening a config also syncs enabled sources into Watch folders.
+
 ## Running via GUI
 
 On Windows, double-click `Launch GUI.bat` in the repo root. It runs `uv` with the `gui` extra (PyQt6) and opens the Audio Recording Manager.

@@ -1,0 +1,494 @@
+"""Portable JSON ``.arm.config`` source sets for multi-directory indexing.
+
+``.arm`` stands for **Audio Recording Manager** (this app’s GUI name), not
+ARM/CPU. The extension marks portable source-set configs for that app.
+
+A config owns the active list of recording sources (directory + format +
+timezone + optional filelist CSV). GUI and CLI both load/save via this module.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from whisper_timestamped.recording_formats.registry import (
+    FORMATS,
+    canonical_format_id,
+    get_format,
+)
+
+APP_CONFIG_VERSION = 1
+DEFAULT_TIMEZONE = "America/Los_Angeles"
+CONFIG_FILE_FILTER = (
+    "Audio Recording Manager configs (*.arm.config *.config);;"
+    "JSON (*.json);;All files (*)"
+)
+
+
+@dataclass
+class SourceSpec:
+    """One recordings directory to scan/index."""
+
+    id: str
+    audio_dir: str
+    format_id: str
+    timezone: str = ""
+    csv_path: str = ""
+    enabled: bool = True
+
+    def resolved_timezone(self, default_tz: str = DEFAULT_TIMEZONE) -> str:
+        tz = (self.timezone or "").strip()
+        return tz if tz else (default_tz or DEFAULT_TIMEZONE)
+
+    def audio_path(self) -> Path:
+        return Path(self.audio_dir) if self.audio_dir else Path()
+
+    def csv_file(self) -> Optional[Path]:
+        text = (self.csv_path or "").strip()
+        return Path(text) if text else None
+
+
+@dataclass
+class AppConfig:
+    """In-memory representation of a ``*.arm.config`` file."""
+
+    version: int = APP_CONFIG_VERSION
+    name: str = ""
+    timezone: str = DEFAULT_TIMEZONE
+    sources: Dict[str, SourceSpec] = field(default_factory=dict)
+
+    def enabled_sources(self) -> List[SourceSpec]:
+        return [s for s in self.sources.values() if s.enabled]
+
+
+def normalize_audio_dir(audio_dir: str | Path) -> str:
+    """Stable absolute-ish string for matching / id derivation."""
+    text = str(audio_dir or "").strip()
+    if not text:
+        return ""
+    try:
+        return str(Path(text).expanduser().resolve())
+    except OSError:
+        return str(Path(text).expanduser())
+
+
+def source_id_from_audio_dir(audio_dir: str | Path) -> str:
+    """Derive a stable source id from a directory path when ``id`` is omitted."""
+    normalized = normalize_audio_dir(audio_dir)
+    if not normalized:
+        return "source"
+    path = Path(normalized)
+    parts = [p for p in path.parts if p not in ("/", "\\") and not re.match(r"^[A-Za-z]:\\?$", p)]
+    if not parts:
+        parts = [path.name or "source"]
+    slug = "_".join(parts[-3:])
+    slug = re.sub(r"[^\w.\-]+", "_", slug, flags=re.UNICODE).strip("_")
+    return slug.lower() or "source"
+
+
+def dir_slug(audio_dir: str | Path) -> str:
+    """Short filesystem-safe slug for nesting per-source filelists."""
+    path = Path(str(audio_dir or "").strip() or "source")
+    name = path.name or "source"
+    slug = re.sub(r"[^\w.\-]+", "_", name, flags=re.UNICODE).strip("_")
+    return (slug or "source")[:80]
+
+
+def default_csv_path_for_source(
+    spec: SourceSpec,
+    *,
+    when: Optional[datetime] = None,
+    default_tz: str = DEFAULT_TIMEZONE,
+) -> Path:
+    """
+    Filelist CSV path for *spec*.
+
+    Uses the format's ``default_filelists_dir`` when set, nested under a
+    per-directory slug so two roots with the same ``format_id`` do not collide.
+    Otherwise writes under ``{audio_dir}/filelists/``.
+    """
+    fmt = get_format(canonical_format_id(spec.format_id) or spec.format_id)
+    day = (when or datetime.now()).strftime("%Y-%m-%d")
+    filename = f"{day}_{fmt.filelist_name_prefix}_file_list.csv"
+    slug = dir_slug(spec.audio_dir)
+    if fmt.default_filelists_dir is not None:
+        return Path(fmt.default_filelists_dir) / slug / filename
+    root = Path(spec.audio_dir) if spec.audio_dir else Path(".")
+    return root / "filelists" / filename
+
+
+def ensure_unique_source_id(
+    desired: str,
+    existing: Iterable[str],
+    *,
+    audio_dir: str = "",
+) -> str:
+    """Return *desired* or a suffixed variant that is not in *existing*."""
+    base = (desired or "").strip() or source_id_from_audio_dir(audio_dir)
+    taken = set(existing)
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base}_{n}" in taken:
+        n += 1
+    return f"{base}_{n}"
+
+
+def parse_source_dict(
+    raw: Dict[str, Any],
+    *,
+    default_tz: str = DEFAULT_TIMEZONE,
+    existing_ids: Optional[Iterable[str]] = None,
+) -> SourceSpec:
+    """Build a ``SourceSpec`` from a JSON object; derive id if missing."""
+    audio_dir = str(raw.get("audio_dir") or raw.get("path") or "").strip()
+    format_raw = str(raw.get("format_id") or "").strip()
+    format_id = canonical_format_id(format_raw) if format_raw else ""
+    desired_id = str(raw.get("id") or "").strip()
+    if not desired_id:
+        desired_id = source_id_from_audio_dir(audio_dir) if audio_dir else "source"
+    source_id = ensure_unique_source_id(
+        desired_id,
+        existing_ids or (),
+        audio_dir=audio_dir,
+    )
+    tz = str(raw.get("timezone") or "").strip()
+    csv_path = str(raw.get("csv_path") or "").strip()
+    enabled = raw.get("enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() not in ("0", "false", "no")
+    return SourceSpec(
+        id=source_id,
+        audio_dir=audio_dir,
+        format_id=format_id or "ios_whisper_app",
+        timezone=tz,
+        csv_path=csv_path,
+        enabled=bool(enabled),
+    )
+
+
+def sources_from_legacy_loaded_csvs(
+    loaded: Dict[str, Any],
+) -> Dict[str, SourceSpec]:
+    """Migrate ``format_id -> csv_path`` prefs into a source map."""
+    result: Dict[str, SourceSpec] = {}
+    for format_id, path in (loaded or {}).items():
+        if not format_id or not path:
+            continue
+        fid = canonical_format_id(str(format_id)) or str(format_id)
+        sid = ensure_unique_source_id(fid, result.keys())
+        result[sid] = SourceSpec(
+            id=sid,
+            audio_dir="",
+            format_id=fid,
+            csv_path=str(path),
+            enabled=True,
+        )
+    ## END for format_id, path in loaded....
+
+    return result
+
+
+def sources_from_prefs_list(
+    raw_list: Any,
+    *,
+    default_tz: str = DEFAULT_TIMEZONE,
+) -> Dict[str, SourceSpec]:
+    """Deserialize a JSON list of source objects from QSettings."""
+    if not isinstance(raw_list, list):
+        return {}
+    result: Dict[str, SourceSpec] = {}
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        spec = parse_source_dict(
+            item,
+            default_tz=default_tz,
+            existing_ids=result.keys(),
+        )
+        result[spec.id] = spec
+    ## END for item in raw_list....
+
+    return result
+
+
+def sources_to_prefs_list(sources: Dict[str, SourceSpec]) -> List[Dict[str, Any]]:
+    """Serialize sources for QSettings (order stable by id)."""
+    return [asdict(sources[key]) for key in sorted(sources.keys())]
+
+
+def validate_sources(
+    sources: Dict[str, SourceSpec],
+    *,
+    require_audio_dir: bool = False,
+) -> List[str]:
+    """Return human-readable warnings/errors (empty list if clean)."""
+    messages: List[str] = []
+    for sid, spec in sources.items():
+        if not spec.format_id:
+            messages.append(f"Source {sid!r}: missing format_id")
+        elif canonical_format_id(spec.format_id) not in FORMATS and spec.format_id not in FORMATS:
+            messages.append(f"Source {sid!r}: unknown format_id {spec.format_id!r}")
+        if require_audio_dir and not (spec.audio_dir or "").strip():
+            messages.append(f"Source {sid!r}: missing audio_dir")
+        elif spec.audio_dir:
+            path = Path(spec.audio_dir)
+            if not path.is_dir():
+                messages.append(f"Source {sid!r}: audio_dir does not exist: {spec.audio_dir}")
+        if spec.csv_path:
+            csv = Path(spec.csv_path)
+            if not csv.is_file():
+                messages.append(f"Source {sid!r}: csv_path missing on disk: {spec.csv_path}")
+    ## END for sid, spec in sources.items()....
+
+    return messages
+
+
+def sources_to_loaded_csv_entries(
+    sources: Dict[str, SourceSpec],
+    *,
+    enabled_only: bool = True,
+) -> List[Tuple[str, str, Path]]:
+    """
+    Entries for table merge: ``(source_id, format_id, csv_path)``.
+
+    Skips sources without an existing CSV file.
+    """
+    entries: List[Tuple[str, str, Path]] = []
+    for sid, spec in sources.items():
+        if enabled_only and not spec.enabled:
+            continue
+        csv = spec.csv_file()
+        if csv is None or not csv.is_file():
+            continue
+        fid = canonical_format_id(spec.format_id) or spec.format_id
+        entries.append((sid, fid, csv))
+    ## END for sid, spec in sources.items()....
+
+    return entries
+
+
+def sources_to_watch_folders(
+    sources: Dict[str, SourceSpec],
+) -> List[Dict[str, Any]]:
+    """Build watch-folder specs from enabled sources that have an audio_dir."""
+    folders: List[Dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for spec in sources.values():
+        if not spec.enabled:
+            continue
+        audio = (spec.audio_dir or "").strip()
+        if not audio:
+            continue
+        key = normalize_audio_dir(audio) or audio
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        fid = canonical_format_id(spec.format_id) or spec.format_id
+        recursive = False
+        try:
+            recursive = bool(get_format(fid).nest_one_level)
+        except KeyError:
+            recursive = False
+        folders.append(
+            {
+                "format_id": fid,
+                "path": audio,
+                "enabled": True,
+                "recursive": recursive,
+            }
+        )
+    ## END for spec in sources.values()....
+
+    return folders
+
+
+def find_source_id_by_audio_dir(
+    sources: Dict[str, SourceSpec],
+    audio_dir: str | Path,
+) -> Optional[str]:
+    """Match an existing source by normalized audio_dir."""
+    target = normalize_audio_dir(audio_dir)
+    if not target:
+        return None
+    for sid, spec in sources.items():
+        if normalize_audio_dir(spec.audio_dir) == target:
+            return sid
+    return None
+
+
+def upsert_source(
+    sources: Dict[str, SourceSpec],
+    *,
+    audio_dir: str | Path,
+    format_id: str,
+    timezone: str = "",
+    csv_path: str | Path = "",
+    enabled: bool = True,
+    source_id: Optional[str] = None,
+) -> SourceSpec:
+    """Insert or update a source keyed by audio_dir (or explicit id)."""
+    audio_str = str(audio_dir or "").strip()
+    existing_id = source_id or find_source_id_by_audio_dir(sources, audio_str)
+    if existing_id and existing_id in sources:
+        prev = sources[existing_id]
+        prev.format_id = canonical_format_id(format_id) or format_id
+        if audio_str:
+            prev.audio_dir = audio_str
+        if timezone:
+            prev.timezone = timezone
+        if csv_path:
+            prev.csv_path = str(csv_path)
+        prev.enabled = enabled
+        return prev
+    ## END if existing_id....
+
+    desired = source_id or (
+        source_id_from_audio_dir(audio_str) if audio_str else "source"
+    )
+    sid = ensure_unique_source_id(desired, sources.keys(), audio_dir=audio_str)
+    spec = SourceSpec(
+        id=sid,
+        audio_dir=audio_str,
+        format_id=canonical_format_id(format_id) or format_id,
+        timezone=timezone or "",
+        csv_path=str(csv_path) if csv_path else "",
+        enabled=enabled,
+    )
+    sources[sid] = spec
+    return spec
+
+
+def load_app_config(path: Path | str) -> AppConfig:
+    """Load and validate a ``*.arm.config`` JSON file."""
+    config_path = Path(path)
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Config not found: {config_path}")
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {config_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config root must be an object: {config_path}")
+
+    version = int(raw.get("version") or APP_CONFIG_VERSION)
+    name = str(raw.get("name") or "").strip()
+    timezone = str(raw.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+    sources: Dict[str, SourceSpec] = {}
+    skipped: List[str] = []
+    for item in raw.get("sources") or []:
+        if not isinstance(item, dict):
+            skipped.append("non-object source entry")
+            continue
+        audio_dir = str(item.get("audio_dir") or item.get("path") or "").strip()
+        format_raw = str(item.get("format_id") or "").strip()
+        if not audio_dir and not item.get("csv_path"):
+            skipped.append("source missing audio_dir and csv_path")
+            continue
+        if format_raw:
+            fid = canonical_format_id(format_raw) or format_raw
+            if fid not in FORMATS:
+                skipped.append(f"unknown format_id {format_raw!r}")
+                continue
+        else:
+            # Allow load without format; GUI/CLI can detect later — default
+            # ios_whisper_app only when still empty after parse.
+            pass
+        spec = parse_source_dict(
+            item,
+            default_tz=timezone,
+            existing_ids=sources.keys(),
+        )
+        sources[spec.id] = spec
+    ## END for item in sources....
+
+    config = AppConfig(
+        version=version,
+        name=name,
+        timezone=timezone,
+        sources=sources,
+    )
+    # Attach skip notes for callers that care (attribute, not in schema).
+    config._load_warnings = skipped  # type: ignore[attr-defined]
+    return config
+
+
+def save_app_config(path: Path | str, config: AppConfig) -> None:
+    """Write *config* as JSON (UTF-8, indented)."""
+    config_path = Path(path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": int(config.version or APP_CONFIG_VERSION),
+        "name": config.name or "",
+        "timezone": config.timezone or DEFAULT_TIMEZONE,
+        "sources": [
+            asdict(config.sources[key]) for key in sorted(config.sources.keys())
+        ],
+    }
+    config_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def app_config_from_sources(
+    sources: Dict[str, SourceSpec],
+    *,
+    name: str = "",
+    timezone: str = DEFAULT_TIMEZONE,
+) -> AppConfig:
+    """Wrap an in-memory source map as an ``AppConfig``."""
+    return AppConfig(
+        version=APP_CONFIG_VERSION,
+        name=name,
+        timezone=timezone or DEFAULT_TIMEZONE,
+        sources=dict(sources),
+    )
+
+
+def scan_source_to_csv(
+    spec: SourceSpec,
+    *,
+    default_tz: str = DEFAULT_TIMEZONE,
+    when: Optional[datetime] = None,
+) -> Path:
+    """
+    Build/probe a filelist CSV for one source (CLI / shared helper).
+
+    Returns the CSV path written. Mutates ``spec.csv_path``.
+    """
+    from scripts.iOSWhisperAppHelpers.extract_m4a_creation_times import (
+        build_file_list_from_audio_dir,
+        extract_for_csv,
+    )
+
+    fid = canonical_format_id(spec.format_id) or spec.format_id
+    fmt = get_format(fid)
+    audio_dir = Path(spec.audio_dir)
+    if not audio_dir.is_dir():
+        raise FileNotFoundError(f"Audio directory not found: {audio_dir}")
+    tz = spec.resolved_timezone(default_tz)
+    csv_path = spec.csv_file() or default_csv_path_for_source(
+        spec, when=when, default_tz=default_tz
+    )
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    build_file_list_from_audio_dir(
+        audio_dir=audio_dir,
+        csv_path=csv_path,
+        tz_name=tz,
+        fmt=fmt,
+    )
+    extract_for_csv(
+        csv_path=csv_path,
+        output_path=csv_path,
+        audio_dir=audio_dir,
+        tz_name=tz,
+        fmt=fmt,
+    )
+    spec.csv_path = str(csv_path)
+    return csv_path

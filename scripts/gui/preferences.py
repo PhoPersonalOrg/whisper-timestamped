@@ -15,6 +15,12 @@ from scripts.gui.idle import (
     normalize_idle_seconds,
     normalize_run_when,
 )
+from whisper_timestamped.app_config import (
+    SourceSpec,
+    sources_from_legacy_loaded_csvs,
+    sources_from_prefs_list,
+    sources_to_prefs_list,
+)
 from whisper_timestamped.recording_formats.completeness import (
     default_watch_folders,
     normalize_watch_folders,
@@ -26,7 +32,7 @@ def _settings() -> QSettings:
 
 
 def _load_loaded_csvs(s: QSettings) -> Dict[str, Path]:
-    """Deserialize format_id → CSV path map; skip missing files."""
+    """Deserialize legacy format_id → CSV path map; skip missing files."""
     loaded_csvs: Dict[str, Path] = {}
     raw = s.value("loaded_csvs", "")
     mapping: Dict[str, Any] = {}
@@ -54,6 +60,36 @@ def _load_loaded_csvs(s: QSettings) -> Dict[str, Path]:
     ## END for format_id, path_str in mapping.items()....
 
     return loaded_csvs
+
+
+def _load_sources(s: QSettings) -> Dict[str, SourceSpec]:
+    """Load source map; migrate from legacy ``loaded_csvs`` when needed."""
+    raw = s.value("sources", "")
+    parsed: Any = raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = []
+        ## END try json.loads....
+
+    ## END if raw is str....
+
+    sources = sources_from_prefs_list(parsed if isinstance(parsed, list) else [])
+    if sources:
+        # Drop CSV paths that no longer exist (keep source otherwise).
+        for spec in sources.values():
+            if spec.csv_path and not Path(spec.csv_path).is_file():
+                spec.csv_path = ""
+            ## END if csv missing....
+
+        ## END for spec in sources.values()....
+
+        return sources
+    ## END if sources....
+
+    legacy = _load_loaded_csvs(s)
+    return sources_from_legacy_loaded_csvs(legacy)
 
 
 def _coerce_bool(raw: Any, default: bool) -> bool:
@@ -117,7 +153,11 @@ def load_prefs() -> Dict[str, Any]:
         "scan_timezone": str(s.value("scan/timezone", "") or ""),
         "scan_csv_path": str(s.value("scan/csv_path", "") or ""),
         "loaded_csvs": _load_loaded_csvs(s),
+        "sources": _load_sources(s),
+        "config_last_path": str(s.value("config/last_path", "") or ""),
+        "config_name": str(s.value("config/name", "") or ""),
         "browse_load_csv_dir": str(s.value("browse/load_csv_dir", "") or ""),
+        "browse_config_dir": str(s.value("browse/config_dir", "") or ""),
         "transcribe_output_dir": str(s.value("transcribe/output_dir", "") or ""),
         "transcribe_backend": str(
             s.value("transcribe/backend", "crisperwhisper") or "crisperwhisper"
@@ -185,11 +225,28 @@ def save_prefs(prefs: Dict[str, Any]) -> None:
         json.dumps(normalize_watch_folders(prefs.get("watch_folders") or [])),
     )
 
-    loaded = prefs.get("loaded_csvs") or {}
-    serializable = {
-        str(fid): str(Path(path))
-        for fid, path in loaded.items()
-        if fid and path
-    }
-    s.setValue("loaded_csvs", json.dumps(serializable))
+    sources = prefs.get("sources") or {}
+    if isinstance(sources, dict):
+        s.setValue("sources", json.dumps(sources_to_prefs_list(sources)))
+        # Keep legacy loaded_csvs in sync for older builds / migration.
+        legacy = {
+            str(spec.format_id): str(spec.csv_path)
+            for spec in sources.values()
+            if isinstance(spec, SourceSpec) and spec.format_id and spec.csv_path
+        }
+        # Last writer wins per format_id (legacy shape).
+        s.setValue("loaded_csvs", json.dumps(legacy))
+    else:
+        loaded = prefs.get("loaded_csvs") or {}
+        serializable = {
+            str(fid): str(Path(path))
+            for fid, path in loaded.items()
+            if fid and path
+        }
+        s.setValue("loaded_csvs", json.dumps(serializable))
+    ## END if sources is dict....
+
+    s.setValue("config/last_path", str(prefs.get("config_last_path", "") or ""))
+    s.setValue("config/name", str(prefs.get("config_name", "") or ""))
+    s.setValue("browse/config_dir", str(prefs.get("browse_config_dir", "") or ""))
     s.sync()
