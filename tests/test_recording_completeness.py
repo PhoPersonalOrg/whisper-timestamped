@@ -12,10 +12,15 @@ from pathlib import Path
 from whisper_timestamped.recording_formats.completeness import (
     default_watch_folders,
     is_recording_complete,
+    recording_path_for_event,
     skip_watch_reason,
 )
 from whisper_timestamped.recording_formats.just_press_record import (
     JustPressRecordFormat,
+)
+from whisper_timestamped.recording_formats.pholog_raw_audio import (
+    PhoLogRawAudioFormat,
+    sidecar_path_for as pholog_sidecar_path_for,
 )
 from whisper_timestamped.recording_formats.rec_continuous import (
     RecContinuousVideoRecorderFormat,
@@ -131,6 +136,59 @@ class TestRecordingCompleteness(unittest.TestCase):
             complete, snap = is_recording_complete(dup, self.fmt)
             self.assertFalse(complete)
             self.assertIsNone(snap)
+        ## END with tempfile....
+
+
+class TestPhoLogRecordingCompleteness(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fmt = PhoLogRawAudioFormat()
+        self.min_age_s = 10.0
+
+    def test_json_watch_path_maps_to_wav(self) -> None:
+        sidecar = Path("20261030_112615_audio.json")
+        media = recording_path_for_event(sidecar)
+        self.assertEqual(media, Path("20261030_112615_audio.wav"))
+        self.assertEqual(skip_watch_reason(sidecar, self.fmt), "audio_sidecar")
+
+    def test_sidecar_complete_false_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "20261030_112615_audio.wav"
+            path.write_bytes(b"x" * 100)
+            pholog_sidecar_path_for(path).write_text(
+                json.dumps({"complete": False, "start_lsl_clock": 1.0}),
+                encoding="utf-8",
+            )
+            _age_file(path)
+            now = time.time()
+            first, snap1 = is_recording_complete(
+                path, self.fmt, None, min_age_s=self.min_age_s, now=now
+            )
+            self.assertFalse(first)
+            self.assertIsNotNone(snap1)
+            second, _snap2 = is_recording_complete(
+                path, self.fmt, snap1, min_age_s=self.min_age_s, now=now
+            )
+            self.assertFalse(second)
+        ## END with tempfile....
+
+    def test_sidecar_complete_true_and_stable_size_is_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "20261030_112615_audio.wav"
+            path.write_bytes(b"x" * 100)
+            pholog_sidecar_path_for(path).write_text(
+                json.dumps({"complete": True, "frames_written": 100}),
+                encoding="utf-8",
+            )
+            _age_file(path)
+            now = time.time()
+            first, snap1 = is_recording_complete(
+                path, self.fmt, None, min_age_s=self.min_age_s, now=now
+            )
+            self.assertFalse(first)
+            second, _snap2 = is_recording_complete(
+                path, self.fmt, snap1, min_age_s=self.min_age_s, now=now
+            )
+            self.assertTrue(second)
         ## END with tempfile....
 
 

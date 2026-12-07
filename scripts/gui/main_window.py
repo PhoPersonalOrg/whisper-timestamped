@@ -1240,6 +1240,8 @@ class MainWindow(QMainWindow):
             return "rec_continuous_video_recorder"
         if "rec_continuous" in name:
             return "rec_continuous"
+        if "pholog_raw_audio" in name or "pholog_raw" in name:
+            return "pholog_raw_audio"
         if "debut" in name:
             return "debut"
         # Default to ios_whisper_app for WhisperApp CSVs

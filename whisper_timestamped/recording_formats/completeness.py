@@ -16,6 +16,11 @@ from whisper_timestamped.recording_formats.base import (
     FILELIST_COLUMNS,
     RecordingsFormat,
 )
+from whisper_timestamped.recording_formats.pholog_raw_audio import (
+    is_pholog_audio_sidecar_path,
+    read_audio_sidecar,
+    sidecar_path_for as pholog_sidecar_path_for,
+)
 from whisper_timestamped.recording_formats.rec_continuous import (
     read_timing_sidecar,
     sidecar_path_for,
@@ -25,6 +30,7 @@ from whisper_timestamped.recording_formats.registry import list_canonical_format
 TIMING_SIDECAR_SUFFIX = ".timing.json"
 DEFAULT_MIN_AGE_S = 10.0
 CAM_FORMAT_IDS = frozenset({"rec_continuous_video_recorder", "rec_continuous"})
+PHOLOG_FORMAT_IDS = frozenset({"pholog_raw_audio"})
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,10 @@ def recording_path_for_event(path: Path) -> Path:
         return path.with_name(stripped)
     ## END if is_timing_sidecar_path(path)....
 
+    if is_pholog_audio_sidecar_path(path):
+        return path.with_suffix(".wav")
+    ## END if is_pholog_audio_sidecar_path(path)....
+
     return path
 
 
@@ -79,6 +89,8 @@ def skip_watch_reason(path: Path, fmt: RecordingsFormat) -> Optional[str]:
     """Return a skip reason, or None if the path is a candidate recording."""
     if is_timing_sidecar_path(path):
         return "timing_sidecar"
+    if is_pholog_audio_sidecar_path(path):
+        return "audio_sidecar"
     if DUP_DIR_NAME in path.parts:
         return "dup_dir"
     if not fmt.matches_file(path):
@@ -92,6 +104,14 @@ def sidecar_is_finalized(recording_file: Path) -> bool:
     if sidecar is None:
         return False
     return sidecar.get("wall_clock_stop_unix") is not None
+
+
+def pholog_sidecar_is_finalized(recording_file: Path) -> bool:
+    """True when the PhoLog raw-audio sidecar is marked ``complete``."""
+    sidecar = read_audio_sidecar(recording_file)
+    if sidecar is None:
+        return False
+    return bool(sidecar.get("complete"))
 
 
 def exclusive_open_succeeds(path: Path) -> bool:
@@ -190,6 +210,14 @@ def is_recording_complete(
         sidecar = sidecar_path_for(media)
         if sidecar.is_file():
             return sidecar_is_finalized(media), snap
+        if require_exclusive_open and not exclusive_open_succeeds(media):
+            return False, snap
+        ## END if sidecar missing and exclusive open failed....
+
+    if fmt.id in PHOLOG_FORMAT_IDS:
+        sidecar = pholog_sidecar_path_for(media)
+        if sidecar.is_file():
+            return pholog_sidecar_is_finalized(media), snap
         if require_exclusive_open and not exclusive_open_succeeds(media):
             return False, snap
         ## END if sidecar missing and exclusive open failed....

@@ -43,7 +43,7 @@ class TestAppConfigRoundTrip(unittest.TestCase):
             upsert_source(
                 sources,
                 audio_dir=d2,
-                format_id="ios_whisper_app",
+                format_id="pholog_raw_audio",
                 timezone="America/Los_Angeles",
                 source_id="pholog_raw",
             )
@@ -57,7 +57,7 @@ class TestAppConfigRoundTrip(unittest.TestCase):
         self.assertEqual(loaded.timezone, "America/Los_Angeles")
         self.assertEqual(set(loaded.sources), {"whisper_active", "pholog_raw"})
         self.assertEqual(
-            loaded.sources["pholog_raw"].format_id, "ios_whisper_app"
+            loaded.sources["pholog_raw"].format_id, "pholog_raw_audio"
         )
         self.assertTrue(loaded.sources["whisper_active"].audio_dir)
 

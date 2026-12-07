@@ -24,6 +24,11 @@ from whisper_timestamped.recording_formats.ios_whisper_app import (
 from whisper_timestamped.recording_formats.just_press_record import (
     JustPressRecordFormat,
 )
+from whisper_timestamped.recording_formats.pholog_raw_audio import (
+    PhoLogRawAudioFormat,
+    parse_pholog_audio_filename,
+    sidecar_path_for as pholog_sidecar_path_for,
+)
 from whisper_timestamped.recording_formats.rec_continuous import (
     RecContinuousFormat,
     RecContinuousVideoRecorderFormat,
@@ -47,6 +52,7 @@ class TestFormatRegistry(unittest.TestCase):
                 "rec_continuous_video_recorder",
                 "ios_whisper_app",
                 "just_press_record",
+                "pholog_raw_audio",
                 "voice_memos",
             },
         )
@@ -135,6 +141,66 @@ class TestDebutAndCam(unittest.TestCase):
             detected = detect_format(root)
             self.assertIsNotNone(detected)
             self.assertEqual(detected.id, "rec_continuous_video_recorder")
+
+
+class TestPhoLogRawAudio(unittest.TestCase):
+    def test_parse_and_match(self):
+        fmt = PhoLogRawAudioFormat()
+        path = Path("20261030_112615_audio.wav")
+        parsed = parse_pholog_audio_filename(path)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed, datetime(2026, 10, 30, 11, 26, 15))
+        self.assertTrue(fmt.matches_file(path))
+        self.assertFalse(fmt.matches_file(Path("20261030_112615_audio.mp3")))
+        self.assertFalse(fmt.matches_file(Path("notes_audio.wav")))
+        self.assertIsNone(parse_pholog_audio_filename(Path("bad_audio.wav")))
+
+    def test_filename_creation_time_fallback(self):
+        fmt = PhoLogRawAudioFormat()
+        path = Path("20261030_112615_audio.wav")
+        self.assertEqual(
+            fmt.extract_creation_time(path), "2026-10-30 11:26:15"
+        )
+
+    def test_sidecar_preferred_creation_time_and_fields(self):
+        fmt = PhoLogRawAudioFormat()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "20260622_185618_audio.wav"
+            media.write_bytes(b"x")
+            sidecar = pholog_sidecar_path_for(media)
+            sidecar.write_text(
+                json.dumps(
+                    {
+                        "start_datetime": "2026-06-22T18:56:18.123456",
+                        "start_lsl_clock": 12.5,
+                        "stop_lsl_clock": 99.1,
+                        "frames_written": 16000,
+                        "sample_rate": 16000,
+                        "complete": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                fmt.extract_creation_time(media), "2026-06-22 18:56:18"
+            )
+            fields = fmt.extra_row_fields(media)
+            self.assertEqual(fields["audio_sidecar"], str(sidecar))
+            self.assertEqual(fields["start_lsl_clock"], 12.5)
+            self.assertEqual(fields["stop_lsl_clock"], 99.1)
+            self.assertEqual(fields["frames_written"], 16000)
+            self.assertEqual(fields["sample_rate"], 16000)
+            self.assertEqual(fields["complete"], True)
+
+    def test_detect_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "20261030_112615_audio.wav").write_bytes(b"x")
+            (root / "20261030_122615_audio.wav").write_bytes(b"x")
+            detected = detect_format(root)
+            self.assertIsNotNone(detected)
+            self.assertEqual(detected.id, "pholog_raw_audio")
 
 
 class TestJustPressRecord(unittest.TestCase):

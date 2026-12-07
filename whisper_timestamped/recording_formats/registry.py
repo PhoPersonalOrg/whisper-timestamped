@@ -13,6 +13,9 @@ from whisper_timestamped.recording_formats.ios_whisper_app import (
 from whisper_timestamped.recording_formats.just_press_record import (
     JustPressRecordFormat,
 )
+from whisper_timestamped.recording_formats.pholog_raw_audio import (
+    PhoLogRawAudioFormat,
+)
 from whisper_timestamped.recording_formats.rec_continuous import (
     RecContinuousFormat,
     RecContinuousVideoRecorderFormat,
@@ -26,6 +29,7 @@ _DETECT_ORDER: List[RecordingsFormat] = [
     JustPressRecordFormat(),
     DebutFormat(),
     RecContinuousVideoRecorderFormat(),
+    PhoLogRawAudioFormat(),
     IOSWhisperAppFormat(),
 ]
 

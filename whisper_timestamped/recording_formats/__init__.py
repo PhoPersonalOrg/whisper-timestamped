@@ -13,6 +13,13 @@ from whisper_timestamped.recording_formats.just_press_record import (
     JustPressRecordFormat,
     parse_just_press_record_path,
 )
+from whisper_timestamped.recording_formats.pholog_raw_audio import (
+    PhoLogRawAudioFormat,
+    is_pholog_audio_sidecar_path,
+    parse_pholog_audio_filename,
+    read_audio_sidecar,
+    sidecar_path_for as pholog_sidecar_path_for,
+)
 from whisper_timestamped.recording_formats.rec_continuous import (
     RecContinuousFormat,
     RecContinuousVideoRecorderFormat,
@@ -52,6 +59,7 @@ __all__ = [
     "DebutFormat",
     "IOSWhisperAppFormat",
     "JustPressRecordFormat",
+    "PhoLogRawAudioFormat",
     "RecContinuousFormat",
     "RecContinuousVideoRecorderFormat",
     "RecordingsFormat",
@@ -61,12 +69,16 @@ __all__ = [
     "default_watch_folders",
     "detect_format",
     "get_format",
+    "is_pholog_audio_sidecar_path",
     "is_recording_complete",
     "is_size_mtime_stable",
     "list_canonical_format_ids",
     "list_canonical_formats",
     "list_format_ids",
     "normalize_watch_folders",
+    "parse_pholog_audio_filename",
+    "pholog_sidecar_path_for",
+    "read_audio_sidecar",
     "recording_path_for_event",
     "sidecar_is_finalized",
     "load_voice_memos_metadata",
