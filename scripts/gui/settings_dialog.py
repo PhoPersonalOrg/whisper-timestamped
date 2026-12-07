@@ -81,8 +81,9 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(720)
+        self.setMinimumWidth(780)
         self.setMinimumHeight(520)
+        self.resize(920, 580)
 
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -264,20 +265,31 @@ class SettingsDialog(QDialog):
         self._table.setHorizontalHeaderLabels(
             ["On", "Format", "Folder", "Recursive"]
         )
-        self._table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.Stretch
-        )
+        self._table.verticalHeader().setVisible(False)
+        self._table.setShowGrid(False)
+        self._table.setWordWrap(False)
+        self._table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self._table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self._table.setSelectionMode(
             QAbstractItemView.SelectionMode.SingleSelection
         )
-        layout.addWidget(self._table)
+        # Tall enough for styled QComboBox widgets inside cells.
+        self._table.verticalHeader().setDefaultSectionSize(40)
+        header = self._table.horizontalHeader()
+        header.setMinimumSectionSize(56)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self._table, stretch=1)
 
         for spec in folders:
             self._add_row(spec)
         ## END for spec in folders....
+
+        self._fit_watch_table_columns()
 
         row_btns = QHBoxLayout()
         add_btn = QPushButton("Add folder…")
@@ -289,6 +301,22 @@ class SettingsDialog(QDialog):
         row_btns.addStretch()
         layout.addLayout(row_btns)
         return tab
+
+    def _fit_watch_table_columns(self) -> None:
+        """Size On/Format/Recursive to contents; keep Folder as the stretch column."""
+        header = self._table.horizontalHeader()
+        for col in (0, 1, 3):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        ## END for col in (0, 1, 3)....
+
+        self._table.resizeColumnsToContents()
+        # Format ids are long; give the combo column room even if sizeHint is tight.
+        format_width = max(self._table.columnWidth(1), 200)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self._table.setColumnWidth(1, format_width)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
 
     def _on_backend_changed(self, index: int) -> None:
         is_crisper = self._backend_combo.currentData() == "crisperwhisper"
@@ -332,9 +360,19 @@ class SettingsDialog(QDialog):
         self._table.setItem(row, 0, enabled_item)
 
         format_combo = QComboBox()
-        for fid in list_canonical_format_ids():
+        format_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        format_ids = list_canonical_format_ids()
+        for fid in format_ids:
             format_combo.addItem(fid, fid)
-        ## END for fid in list_canonical_format_ids()....
+        ## END for fid in format_ids....
+
+        if format_ids:
+            format_combo.setMinimumContentsLength(
+                max(len(fid) for fid in format_ids)
+            )
+        ## END if format_ids....
 
         format_id = canonical_format_id(str(spec.get("format_id") or ""))
         idx = format_combo.findData(format_id)
@@ -344,7 +382,9 @@ class SettingsDialog(QDialog):
 
         self._table.setCellWidget(row, 1, format_combo)
 
-        path_item = QTableWidgetItem(str(spec.get("path") or ""))
+        path_text = str(spec.get("path") or "")
+        path_item = QTableWidgetItem(path_text)
+        path_item.setToolTip(path_text)
         self._table.setItem(row, 2, path_item)
 
         recursive_item = QTableWidgetItem()
@@ -375,6 +415,7 @@ class SettingsDialog(QDialog):
                 "recursive": recursive,
             }
         )
+        self._fit_watch_table_columns()
 
     def _remove_selected(self) -> None:
         row = self._table.currentRow()

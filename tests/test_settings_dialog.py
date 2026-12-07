@@ -87,6 +87,28 @@ class TestSettingsDialogAccessors(unittest.TestCase):
         self.assertEqual(dlg.folders(), folders)
         dlg.close()
 
+    def test_watch_table_hides_row_header_and_stretches_folder(self):
+        from PyQt6.QtWidgets import QHeaderView
+
+        format_ids = list_format_ids()
+        dlg = SettingsDialog(
+            [
+                {
+                    "format_id": format_ids[0],
+                    "path": "C:/recordings/very/long/nested/folder/path",
+                    "enabled": True,
+                    "recursive": False,
+                }
+            ]
+        )
+        self.assertFalse(dlg._table.verticalHeader().isVisible())
+        self.assertEqual(
+            dlg._table.horizontalHeader().sectionResizeMode(2),
+            QHeaderView.ResizeMode.Stretch,
+        )
+        self.assertGreaterEqual(dlg._table.columnWidth(1), 200)
+        dlg.close()
+
 
 class TestTranscribeConfigDialog(unittest.TestCase):
     @classmethod

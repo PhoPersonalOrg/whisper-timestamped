@@ -157,6 +157,17 @@ QHeaderView::section {{
 QHeaderView::section:hover {{
     background-color: {_BG_HOVER};
 }}
+QTableCornerButton::section {{
+    background-color: {_BG_MID};
+    border: none;
+    border-right: 1px solid {_BORDER};
+    border-bottom: 1px solid {_BORDER};
+}}
+QTableWidget QComboBox {{
+    min-width: 0px;
+    padding: 4px 8px;
+    min-height: 22px;
+}}
 
 /* ── Inputs ─────────────────────────────────────────────────────── */
 QLineEdit, QSpinBox, QDoubleSpinBox {{
