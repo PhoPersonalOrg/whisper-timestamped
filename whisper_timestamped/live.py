@@ -358,7 +358,7 @@ class LiveTranscriber:
 
 def cli(argv: Optional[List[str]] = None):
     p = argparse.ArgumentParser(description="Near real-time microphone transcription with faster-whisper")
-    p.add_argument("--model", default="large-v3", help="Model size or path (e.g., tiny, base, small, medium, large-v3)")
+    p.add_argument("--model", default="large-v3", help="faster-whisper model size or path (e.g., tiny, base, small, medium, large-v3). Cohere Transcribe 2 is not supported in live mode; use whisper_timestamped CLI/batch instead.")
     p.add_argument("--device", default="cuda", help="cuda or cpu (auto if omitted)")
     p.add_argument("--compute-type", dest="compute_type", default=None, help="float16, int8, int8_float16, etc. (auto if omitted)")
     p.add_argument("--language", default="en", help="Hint language code (auto-detect if omitted)")

@@ -231,6 +231,11 @@ class TranscribeWorker(QThread):
             sys.stdout = writer
 
             try:
+                cohere_mode = (
+                    self.crisper_mode
+                    if self.crisper_mode in ("verbatim", "clean")
+                    else "verbatim"
+                )
                 process_recordings(
                     filelist_csv=tmp_path,
                     output_dir=self.output_dir,
@@ -238,6 +243,7 @@ class TranscribeWorker(QThread):
                     model_name=self.model_name,
                     crisper_mode=self.crisper_mode,
                     crisper_runtime=self.crisper_runtime,
+                    cohere_transcript_mode=cohere_mode,
                     interrupt=self._interrupt,
                     on_file_start=self._on_file_start,
                     on_file_done=self._on_file_done,

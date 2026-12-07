@@ -1,9 +1,9 @@
 [project]
 name = "whisper-timestamped"
-version = "0.3.2"
+version = "0.4.0"
 description = "Multi-lingual Automatic Speech Recognition (ASR) based on Whisper models, with accurate word timestamps, access to language detection confidence, several options for Voice Activity Detection (VAD), and more."
 readme = "README.md"
-requires-python = ">=3.10,<3.11"
+requires-python = ">=3.11,<3.13"
 license = {text = "MIT"}
 authors = [
     {name = "Jeronymous"},
@@ -94,6 +94,11 @@ vad_silero = [
 vad_auditok = [
     "auditok",
 ]
+# Cohere Transcribe 2 / Nano: needs transformers main until the next PyPI release
+# (Python 3.11+). Install with: uv sync --extra cohere
+cohere = [
+    "transformers[torch,audio] @ git+https://github.com/huggingface/transformers.git",
+]
 test = [
     "jsonschema",
 ]
@@ -137,6 +142,9 @@ exclude = ["tests*"]
 package = true
 
 [tool.uv.sources]
+# Cohere Transcribe 2 needs transformers from GitHub main (until the next PyPI
+# release). That pin lives in the `cohere` optional-dependency direct URL so
+# these pytorch-cu130 / pytorch-cpu indexes stay unchanged for torch*.
 openai-whisper = { git = "https://github.com/openai/whisper.git" }
 phopylslhelper = { git = "https://github.com/PhoPersonalOrg/phopylslhelper.git", rev='develop' }
 torch = [

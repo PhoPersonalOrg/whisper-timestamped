@@ -106,6 +106,7 @@ def transcribe_timestamped(
     backend=None,
     crisper_mode="verbatim",
     crisper_runtime="auto",
+    cohere_transcript_mode="verbatim",
 
     # Other Whisper options
     temperature=0.0 if USE_EFFICIENT_BY_DEFAULT else (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
@@ -252,14 +253,26 @@ def transcribe_timestamped(
         load_crisper_model,
         transcribe_crisper,
     )
+    from whisper_timestamped.cohere_backend import (
+        apply_vad_time_offset,
+        is_cohere_model,
+        is_cohere_model_name,
+        load_cohere_model,
+        transcribe_cohere,
+    )
 
     # Resolve string model names (default remains openai-whisper)
     if isinstance(model, str):
         load_backend = backend or DEFAULT_BACKEND
+        # Auto-select Cohere when the model id/alias is a Cohere Transcribe 2 name
+        if load_backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_cohere_model_name(model):
+            load_backend = "cohere"
         if load_backend == "crisperwhisper":
             model = load_crisper_model(
                 model, crisper_runtime=crisper_runtime
             )
+        elif load_backend in ("cohere", "cohere-transcribe"):
+            model = load_cohere_model(model)
         else:
             model = load_model(
                 model, backend=load_backend, crisper_runtime=crisper_runtime
@@ -303,6 +316,37 @@ def transcribe_timestamped(
                     segment["start"], segment["end"] = convert_timestamps(
                         segment["start"], segment["end"]
                     )
+        if vad_segments is not None:
+            transcription["speech_activity"] = [
+                {"start": s, "end": e} for (s, e) in vad_segments
+            ]
+        return transcription
+
+    # Opt-in Cohere Transcribe 2 path: native 10 ms word timestamps
+    if is_cohere_model(model):
+        vad = check_vad_method(vad)
+        convert_timestamps = None
+        vad_segments = None
+        if vad is not None:
+            audio = get_audio_tensor(audio)
+            audio, vad_segments, convert_timestamps = remove_non_speech(
+                audio,
+                method=vad,
+                sample_rate=SAMPLE_RATE,
+                plot=plot_word_alignment,
+                avoid_empty_speech=True,
+            )
+        transcription = transcribe_cohere(
+            model,
+            audio,
+            language=language,
+            transcript_mode=cohere_transcript_mode,
+            remove_punctuation_from_words=remove_punctuation_from_words,
+            verbose=verbose,
+        )
+        if result_corrector is not None:
+            transcription = result_corrector(transcription)
+        transcription = apply_vad_time_offset(transcription, convert_timestamps)
         if vad_segments is not None:
             transcription["speech_activity"] = [
                 {"start": s, "end": e} for (s, e) in vad_segments
@@ -2553,7 +2597,10 @@ def load_model(
         Device to use. If None, use CUDA if there is a GPU available, otherwise CPU.
     backend : str, optional
         Backend to use. One of "openai-whisper" (default), "transformers",
-        or "crisperwhisper" (vendored CrisperWhisper; CT2 on Linux when available).
+        "crisperwhisper" (vendored CrisperWhisper; CT2 on Linux when available),
+        or "cohere" / "cohere-transcribe" (Cohere Transcribe 2 / Nano).
+        When ``name`` is a Cohere alias (e.g. ``cohere-transcribe-2``) and
+        backend is the default openai-whisper, Cohere is selected automatically.
     download_root : str, optional
         Root folder to download the model to. If None, use the default download root (typically: ~/.cache)
     in_memory : bool, optional
@@ -2562,11 +2609,22 @@ def load_model(
         For backend="crisperwhisper": "auto" (CT2 fork if present, else transformers),
         "ct2", or "transformers".
     """
+    from whisper_timestamped.cohere_backend import (
+        is_cohere_model_name,
+        load_cohere_model,
+    )
+
+    if backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_cohere_model_name(name):
+        backend = "cohere"
+
     if backend == "crisperwhisper":
         from whisper_timestamped.crisper_backend import load_crisper_model
         return load_crisper_model(
             name, device=device, crisper_runtime=crisper_runtime
         )
+
+    if backend in ("cohere", "cohere-transcribe"):
+        return load_cohere_model(name, device=device, download_root=download_root)
 
     if backend == "transformers":
         try:
@@ -3145,12 +3203,13 @@ def cli():
                         version=f'{__version__} -- Whisper {whisper.__version__} in {os.path.realpath(os.path.dirname(whisper.__file__))}')
 
     parser.add_argument('audio', help="audio file(s) to transcribe", nargs='+')
-    parser.add_argument('--model', help=f"name of the Whisper model to use. Examples: {', '.join(whisper.available_models())}", default="small")
+    parser.add_argument('--model', help=f"name of the Whisper model to use. Examples: {', '.join(whisper.available_models())}, or Cohere aliases cohere-transcribe-2 / cohere-transcribe-2-nano", default="small")
     parser.add_argument("--model_dir", default=None, help="the path to save model files; uses ~/.cache/whisper by default", type=str)
     parser.add_argument("--device", default=get_default_device(), help="device to use for PyTorch inference")
-    parser.add_argument("--backend", default=DEFAULT_BACKEND, help="Which backend to use", choices=["openai-whisper", "transformers", "crisperwhisper"], type=str)
+    parser.add_argument("--backend", default=DEFAULT_BACKEND, help="Which backend to use", choices=["openai-whisper", "transformers", "crisperwhisper", "cohere", "cohere-transcribe"], type=str)
     parser.add_argument("--crisper_mode", default="verbatim", help="CrisperWhisper transcription mode (backend=crisperwhisper only)", choices=["verbatim", "intended"], type=str)
     parser.add_argument("--crisper_runtime", default="auto", help="CrisperWhisper inference runtime: auto (CT2 on Linux/WSL if fork installed, else transformers), ct2, or transformers", choices=["auto", "ct2", "transformers"], type=str)
+    parser.add_argument("--cohere_transcript_mode", default="verbatim", help="Cohere Transcribe 2 mode (backend=cohere only): verbatim keeps fillers; clean removes them", choices=["verbatim", "clean"], type=str)
     parser.add_argument("--output_dir", "-o", default=None, help="directory to save the outputs", type=str)
     valid_formats = ["txt", "vtt", "srt", "tsv", "csv", "json"]
     def str2output_formats(string):

@@ -211,6 +211,35 @@ uv sync --extra crisper_ct2
 
 Do **not** combine `crisper_ct2` with the `live` extra in the same environment — `faster-whisper` installs upstream `ctranslate2`, which clobbers the fork. First CT2 load converts weights once into `~/.cache/crisperwhisper/`.
 
+### Optional Cohere Transcribe 2 backend
+
+Local [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) / [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) support uses Hugging Face `transformers` (`AutoProcessor` + `AutoModelForSpeechSeq2Seq`) with native **10 ms** word timestamps. Requires **Python 3.11+** and `transformers` from GitHub `main` until the next PyPI release:
+
+```bash
+uv sync --extra cohere
+# or: pip install "transformers[torch,audio] @ git+https://github.com/huggingface/transformers"
+```
+
+```python
+import whisper_timestamped as whisper
+
+model = whisper.load_model("cohere-transcribe-2", backend="cohere", device="cuda")
+# or: "cohere-transcribe-2-nano" / "CohereLabs/cohere-transcribe-2.0"
+result = whisper.transcribe(
+    model, "AUDIO.wav", language="en", cohere_transcript_mode="verbatim", vad="silero"
+)
+# result shape matches {text, language, segments[].words[{text, start, end}]}
+```
+
+CLI (model alias alone also auto-selects the Cohere backend):
+
+```bash
+whisper_timestamped AUDIO.wav --model cohere-transcribe-2 --cohere_transcript_mode clean
+whisper_timestamped AUDIO.wav --model cohere-transcribe-2-nano --backend cohere
+```
+
+`cohere_transcript_mode`: `verbatim` (default, keeps fillers) or `clean`. Pass `language=None` for automatic language detection. Silero/Auditok VAD chunking is supported; word times are offset back to the original timeline.
+
 ### Command line
 
 You can also use `whisper_timestamped` on the command line, similarly to `whisper`. See help with:
@@ -577,8 +606,10 @@ Load a Whisper model from a given name or path.
   Device to use. If None, use CUDA if available, otherwise CPU.
 
 - `backend`: str, default "openai-whisper"
-  Backend to use. One of `"openai-whisper"`, `"transformers"`, or
-  `"crisperwhisper"` (vendored CrisperWhisper transformers path).
+  Backend to use. One of `"openai-whisper"`, `"transformers"`,
+  `"crisperwhisper"` (vendored CrisperWhisper), or `"cohere"` /
+  `"cohere-transcribe"` (Cohere Transcribe 2 / Nano). Cohere aliases such as
+  `cohere-transcribe-2` auto-select this backend when the default is used.
 
 - `download_root`: str, optional (default: None)
   Root folder to download the model to. If None, use the default download root.

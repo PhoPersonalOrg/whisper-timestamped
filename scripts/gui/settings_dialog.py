@@ -169,6 +169,7 @@ class SettingsDialog(QDialog):
         self._backend_combo = QComboBox()
         self._backend_combo.addItem("CrisperWhisper", "crisperwhisper")
         self._backend_combo.addItem("OpenAI Whisper", "openai-whisper")
+        self._backend_combo.addItem("Cohere Transcribe 2", "cohere")
         form.addRow("Backend:", self._backend_combo)
 
         self._model_edit = QLineEdit(transcribe_model or "turbo")
@@ -177,12 +178,13 @@ class SettingsDialog(QDialog):
         self._mode_combo = QComboBox()
         self._mode_combo.addItem("Verbatim", "verbatim")
         self._mode_combo.addItem("Intended", "intended")
+        self._mode_combo.addItem("Clean", "clean")
         mode_idx = self._mode_combo.findData(transcribe_crisper_mode)
         if mode_idx >= 0:
             self._mode_combo.setCurrentIndex(mode_idx)
         ## END if mode_idx >= 0....
 
-        self._mode_label = QLabel("CrisperWhisper Mode:")
+        self._mode_label = QLabel("Mode:")
         form.addRow(self._mode_label, self._mode_combo)
 
         idx = self._backend_combo.findData(transcribe_backend)
@@ -319,20 +321,54 @@ class SettingsDialog(QDialog):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
 
     def _on_backend_changed(self, index: int) -> None:
-        is_crisper = self._backend_combo.currentData() == "crisperwhisper"
-        self._mode_combo.setVisible(is_crisper)
-        self._mode_label.setVisible(is_crisper)
-        if is_crisper:
-            if self._model_edit.text() in ("medium.en", "medium"):
-                self._model_edit.setText("turbo")
-            ## END if model is openai default....
-
+        backend = self._backend_combo.currentData()
+        is_crisper = backend == "crisperwhisper"
+        is_cohere = backend in ("cohere", "cohere-transcribe")
+        show_mode = is_crisper or is_cohere
+        self._mode_combo.setVisible(show_mode)
+        self._mode_label.setVisible(show_mode)
+        if is_cohere:
+            self._mode_label.setText("Cohere Mode:")
+            self._rebuild_mode_combo(["verbatim", "clean"], labels=["Verbatim", "Clean"])
+            default_model = "cohere-transcribe-2-nano"
+            swap_from = ("medium.en", "medium", "turbo", "large-v3")
+        elif is_crisper:
+            self._mode_label.setText("CrisperWhisper Mode:")
+            self._rebuild_mode_combo(
+                ["verbatim", "intended"], labels=["Verbatim", "Intended"]
+            )
+            default_model = "turbo"
+            swap_from = (
+                "medium.en",
+                "medium",
+                "cohere-transcribe-2",
+                "cohere-transcribe-2-nano",
+            )
         else:
-            if self._model_edit.text() in ("turbo", "medium"):
-                self._model_edit.setText("medium.en")
-            ## END if model is crisper default....
+            # Keep prior mode selection while hidden (prefs round-trip).
+            default_model = "medium.en"
+            swap_from = (
+                "turbo",
+                "medium",
+                "cohere-transcribe-2",
+                "cohere-transcribe-2-nano",
+            )
+        if self._model_edit.text() in swap_from:
+            self._model_edit.setText(default_model)
+        ## END if model should switch with backend....
 
-        ## END if is_crisper....
+    def _rebuild_mode_combo(self, values: list, labels: list) -> None:
+        current = self._mode_combo.currentData()
+        self._mode_combo.blockSignals(True)
+        self._mode_combo.clear()
+        for label, value in zip(labels, values):
+            self._mode_combo.addItem(label, value)
+        mode_idx = self._mode_combo.findData(current)
+        if mode_idx >= 0:
+            self._mode_combo.setCurrentIndex(mode_idx)
+        elif self._mode_combo.count():
+            self._mode_combo.setCurrentIndex(0)
+        self._mode_combo.blockSignals(False)
 
     def _browse_output_dir(self) -> None:
         path = QFileDialog.getExistingDirectory(

@@ -336,6 +336,7 @@ def process_recordings(
     model_name: str = None,
     crisper_mode: str = "verbatim",
     crisper_runtime: str = "auto",
+    cohere_transcript_mode: str = "verbatim",
     filelist_csv: Optional[Path] = None,
     interrupt: Optional[_GracefulInterruptState] = None,
     on_file_start: Optional[Callable] = None,
@@ -469,16 +470,22 @@ def process_recordings(
     print(f"Found {len(jobs)} file(s) to process")
 
     # Load the model once (after file discovery so progress is visible sooner)
+    _hf_backends = ("crisperwhisper", "cohere", "cohere-transcribe")
     if model_name is None:
-        model_name = "turbo" if backend == "crisperwhisper" else "medium.en"
+        if backend == "crisperwhisper":
+            model_name = "turbo"
+        elif backend in ("cohere", "cohere-transcribe"):
+            model_name = "cohere-transcribe-2-nano"
+        else:
+            model_name = "medium.en"
     model_path_root = host_path(model_path_root).resolve()
-    # CrisperWhisper weights come from HuggingFace cache, not model_path_root.
-    if backend != "crisperwhisper":
+    # CrisperWhisper / Cohere weights come from HuggingFace cache, not model_path_root.
+    if backend not in _hf_backends:
         assert model_path_root.exists()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(
         f"Loading Whisper model {model_name!r} (backend={backend}, device={device}"
-        + (f", model_path_root='{model_path_root.as_posix()}'" if backend != "crisperwhisper" else "")
+        + (f", model_path_root='{model_path_root.as_posix()}'" if backend not in _hf_backends else "")
         + ")..."
     )
     t0_model = time.perf_counter()
@@ -507,6 +514,7 @@ def process_recordings(
         "model_name": model_name,
         "crisper_mode": crisper_mode,
         "crisper_runtime": crisper_runtime,
+        "cohere_transcript_mode": cohere_transcript_mode,
         "language": "en",
         "vad": "silero",
         "remove_empty_words": True,
@@ -623,6 +631,7 @@ def process_recordings(
                         vad="silero",
                         remove_empty_words=True,
                         crisper_mode=crisper_mode,
+                        cohere_transcript_mode=cohere_transcript_mode,
                         hotwords=hotwords,
                         initial_prompt=initial_prompt,
                     )
