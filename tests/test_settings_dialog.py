@@ -95,6 +95,31 @@ class TestSettingsDialogAccessors(unittest.TestCase):
         self.assertEqual(dlg.folders(), folders)
         dlg.close()
 
+    def test_auto_transcribe_off_disables_when_how_controls(self):
+        dlg = SettingsDialog(
+            auto_transcribe=False,
+            run_when="idle",
+            idle_seconds=300,
+            low_priority=True,
+        )
+        self.assertFalse(dlg.auto_transcribe())
+        self.assertFalse(dlg._when_group.isEnabled())
+        self.assertFalse(dlg._always_radio.isEnabled())
+        self.assertFalse(dlg._idle_radio.isEnabled())
+        self.assertFalse(dlg._idle_combo.isEnabled())
+        self.assertFalse(dlg._low_priority_cb.isEnabled())
+
+        dlg._auto_cb.setChecked(True)
+        self.assertTrue(dlg._when_group.isEnabled())
+        self.assertTrue(dlg._always_radio.isEnabled())
+        self.assertTrue(dlg._idle_radio.isEnabled())
+        self.assertTrue(dlg._low_priority_cb.isEnabled())
+        self.assertTrue(dlg._idle_combo.isEnabled())
+
+        dlg._always_radio.setChecked(True)
+        self.assertFalse(dlg._idle_combo.isEnabled())
+        dlg.close()
+
     def test_watch_table_hides_row_header_and_stretches_folder(self):
         from PyQt6.QtWidgets import QHeaderView
 

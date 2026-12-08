@@ -97,7 +97,6 @@ class SettingsDialog(QDialog):
         tabs = QTabWidget()
         tabs.addTab(
             self._build_general_tab(
-                auto_transcribe=auto_transcribe,
                 start_with_windows=start_with_windows,
                 show_autostart=show_autostart,
                 scan_timezone=scan_timezone,
@@ -116,11 +115,12 @@ class SettingsDialog(QDialog):
         )
         tabs.addTab(
             self._build_background_tab(
+                auto_transcribe=auto_transcribe,
                 run_when=run_when,
                 idle_seconds=idle_seconds,
                 low_priority=low_priority,
             ),
-            "Background",
+            "Auto-transcribe",
         )
         tabs.addTab(self._build_watch_tab(folders or []), "Watch folders")
         layout.addWidget(tabs)
@@ -139,7 +139,6 @@ class SettingsDialog(QDialog):
     def _build_general_tab(
         self,
         *,
-        auto_transcribe: bool,
         start_with_windows: bool,
         show_autostart: bool,
         scan_timezone: str,
@@ -148,10 +147,6 @@ class SettingsDialog(QDialog):
         tab = QWidget()
         form = QFormLayout(tab)
         form.setSpacing(10)
-
-        self._auto_cb = QCheckBox("Auto-transcribe completed recordings")
-        self._auto_cb.setChecked(bool(auto_transcribe))
-        form.addRow(self._auto_cb)
 
         self._exit_when_finished_cb = QCheckBox(
             "Exit when Finished (manual Transcribe only)"
@@ -237,14 +232,20 @@ class SettingsDialog(QDialog):
     def _build_background_tab(
         self,
         *,
+        auto_transcribe: bool,
         run_when: str,
         idle_seconds: int,
         low_priority: bool,
     ) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        group = QGroupBox("When to auto-transcribe")
-        bg_layout = QVBoxLayout(group)
+
+        self._auto_cb = QCheckBox("Auto-transcribe completed recordings")
+        self._auto_cb.setChecked(bool(auto_transcribe))
+        layout.addWidget(self._auto_cb)
+
+        self._when_group = QGroupBox("When to auto-transcribe")
+        bg_layout = QVBoxLayout(self._when_group)
         self._run_when_group = QButtonGroup(self)
         self._always_radio = QRadioButton("Whenever files are ready")
         self._idle_radio = QRadioButton("When this computer is idle")
@@ -259,7 +260,8 @@ class SettingsDialog(QDialog):
         ## END if run_when is always....
 
         idle_row = QHBoxLayout()
-        idle_row.addWidget(QLabel("Idle for:"))
+        self._idle_for_label = QLabel("Idle for:")
+        idle_row.addWidget(self._idle_for_label)
         self._idle_combo = QComboBox()
         chosen_idle = normalize_idle_seconds(idle_seconds)
         for seconds in IDLE_SECONDS_CHOICES:
@@ -279,8 +281,9 @@ class SettingsDialog(QDialog):
         self._low_priority_cb.setChecked(bool(low_priority))
         bg_layout.addWidget(self._low_priority_cb)
         self._idle_radio.toggled.connect(self._sync_idle_combo_enabled)
-        self._sync_idle_combo_enabled(self._idle_radio.isChecked())
-        layout.addWidget(group)
+        self._auto_cb.toggled.connect(self._sync_auto_transcribe_controls)
+        self._sync_auto_transcribe_controls(self._auto_cb.isChecked())
+        layout.addWidget(self._when_group)
         layout.addStretch()
         return tab
 
@@ -487,7 +490,17 @@ class SettingsDialog(QDialog):
         ## END if row >= 0....
 
     def _sync_idle_combo_enabled(self, idle_selected: bool) -> None:
-        self._idle_combo.setEnabled(bool(idle_selected))
+        enabled = bool(idle_selected) and self._auto_cb.isChecked()
+        self._idle_combo.setEnabled(enabled)
+        self._idle_for_label.setEnabled(enabled)
+
+    def _sync_auto_transcribe_controls(self, enabled: bool) -> None:
+        on = bool(enabled)
+        self._when_group.setEnabled(on)
+        self._always_radio.setEnabled(on)
+        self._idle_radio.setEnabled(on)
+        self._low_priority_cb.setEnabled(on)
+        self._sync_idle_combo_enabled(self._idle_radio.isChecked())
 
     def auto_transcribe(self) -> bool:
         return self._auto_cb.isChecked()
