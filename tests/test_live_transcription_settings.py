@@ -20,6 +20,8 @@ class TestLiveModelChoices(unittest.TestCase):
         self.assertIn("crisperwhisper-turbo", LIVE_MODEL_CHOICES)
         self.assertIn("cohere-transcribe-2", LIVE_MODEL_CHOICES)
         self.assertIn("cohere-transcribe-2-nano", LIVE_MODEL_CHOICES)
+        self.assertIn("cohere-transcribe-2-8bit", LIVE_MODEL_CHOICES)
+        self.assertIn("cohere-transcribe-2-mlx", LIVE_MODEL_CHOICES)
 
 
 class TestLiveBackendDispatch(unittest.TestCase):
@@ -33,6 +35,11 @@ class TestLiveBackendDispatch(unittest.TestCase):
         self.assertEqual(resolve_live_backend_kind("cohere-transcribe-2"), "cohere")
         self.assertEqual(
             resolve_live_backend_kind("cohere-transcribe-2-nano"), "cohere"
+        )
+        self.assertEqual(resolve_live_backend_kind("cohere-transcribe-2-8bit"), "mlx")
+        self.assertEqual(
+            resolve_live_backend_kind("nativ-community/cohere-transcribe-2.0-8bit"),
+            "mlx",
         )
 
     def test_crisper_shorthand_mapping(self):

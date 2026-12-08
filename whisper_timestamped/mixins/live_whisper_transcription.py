@@ -48,6 +48,8 @@ LIVE_MODEL_CHOICES = [
     "crisperwhisper-turbo",
     "cohere-transcribe-2-nano",
     "cohere-transcribe-2",
+    "cohere-transcribe-2-8bit",
+    "cohere-transcribe-2-mlx",
 ]
 
 # User-editable LiveConfig fields persisted across app restarts.

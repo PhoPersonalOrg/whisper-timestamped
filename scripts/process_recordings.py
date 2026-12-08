@@ -481,12 +481,21 @@ def process_recordings(
     print(f"Found {len(jobs)} file(s) to process")
 
     # Load the model once (after file discovery so progress is visible sooner)
-    _hf_backends = ("crisperwhisper", "cohere", "cohere-transcribe")
+    _hf_backends = (
+        "crisperwhisper",
+        "cohere",
+        "cohere-transcribe",
+        "mlx",
+        "mlx-cohere",
+        "mlx-audio",
+    )
     if model_name is None:
         if backend == "crisperwhisper":
             model_name = "turbo"
         elif backend in ("cohere", "cohere-transcribe"):
             model_name = "cohere-transcribe-2"
+        elif backend in ("mlx", "mlx-cohere", "mlx-audio"):
+            model_name = "cohere-transcribe-2-8bit"
         else:
             model_name = "medium.en"
     model_path_root = host_path(model_path_root).resolve()

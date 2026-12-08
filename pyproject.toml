@@ -1,6 +1,6 @@
 [project]
 name = "whisper-timestamped"
-version = "0.4.0"
+version = "0.4.1"
 description = "Multi-lingual Automatic Speech Recognition (ASR) based on Whisper models, with accurate word timestamps, access to language detection confidence, several options for Voice Activity Detection (VAD), and more."
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -52,7 +52,6 @@ dependencies = [
     "soundfile>=0.12.1",
     "wheel>=0.45.1",
     "pytest>=9.1.1",
-    "mlx-audio>=0.6.10",
 ]
 
 [project.optional-dependencies]
@@ -100,6 +99,14 @@ vad_auditok = [
 # (Python 3.11+). Install with: uv sync --extra cohere
 cohere = [
     "transformers[torch,audio] @ git+https://github.com/huggingface/transformers.git",
+]
+# Apple Silicon MLX Cohere Transcribe 2 (nativ-community quantized ports).
+# Install with: uv sync --extra mlx
+# Git pin for mlx-audio lives in [tool.uv.sources] (PEP 508 rejects URL+marker
+# in the same optional-dep string under setuptools validation).
+mlx = [
+    "mlx==0.32.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx-audio; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 test = [
     "jsonschema",
@@ -150,6 +157,7 @@ package = true
 # these pytorch-cu130 / pytorch-cpu indexes stay unchanged for torch*.
 openai-whisper = { git = "https://github.com/openai/whisper.git" }
 phopylslhelper = { git = "https://github.com/PhoPersonalOrg/phopylslhelper.git", rev='develop' }
+mlx-audio = { git = "https://github.com/Neywa-Labs/mlx-audio.git", rev = "972abd575e6ac0e52026c4ced37bca1624ca50c7", marker = "sys_platform == 'darwin' and platform_machine == 'arm64'" }
 torch = [
   { index = "pytorch-cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]

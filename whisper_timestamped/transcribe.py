@@ -261,17 +261,29 @@ def transcribe_timestamped(
         load_cohere_model,
         transcribe_cohere,
     )
+    from whisper_timestamped.mlx_cohere_backend import (
+        is_mlx_backend,
+        is_mlx_cohere_model,
+        is_mlx_cohere_model_name,
+        load_mlx_cohere_model,
+        transcribe_mlx_cohere,
+    )
 
     # Resolve string model names (default remains openai-whisper)
     if isinstance(model, str):
         load_backend = backend or DEFAULT_BACKEND
+        # Auto-select MLX before transformers Cohere (distinct aliases / nativ-community ids)
+        if load_backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_mlx_cohere_model_name(model):
+            load_backend = "mlx"
         # Auto-select Cohere when the model id/alias is a Cohere Transcribe 2 name
-        if load_backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_cohere_model_name(model):
+        elif load_backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_cohere_model_name(model):
             load_backend = "cohere"
         if load_backend == "crisperwhisper":
             model = load_crisper_model(
                 model, crisper_runtime=crisper_runtime
             )
+        elif is_mlx_backend(load_backend):
+            model = load_mlx_cohere_model(model)
         elif load_backend in ("cohere", "cohere-transcribe"):
             model = load_cohere_model(model)
         else:
@@ -338,6 +350,37 @@ def transcribe_timestamped(
                 avoid_empty_speech=True,
             )
         transcription = transcribe_cohere(
+            model,
+            audio,
+            language=language,
+            transcript_mode=cohere_transcript_mode,
+            remove_punctuation_from_words=remove_punctuation_from_words,
+            verbose=verbose,
+        )
+        if result_corrector is not None:
+            transcription = result_corrector(transcription)
+        transcription = apply_vad_time_offset(transcription, convert_timestamps)
+        if vad_segments is not None:
+            transcription["speech_activity"] = [
+                {"start": s, "end": e} for (s, e) in vad_segments
+            ]
+        return transcription
+
+    # Opt-in MLX Cohere Transcribe 2 path (Apple Silicon / mlx-audio)
+    if is_mlx_cohere_model(model):
+        vad = check_vad_method(vad)
+        convert_timestamps = None
+        vad_segments = None
+        if vad is not None:
+            audio = get_audio_tensor(audio)
+            audio, vad_segments, convert_timestamps = remove_non_speech(
+                audio,
+                method=vad,
+                sample_rate=SAMPLE_RATE,
+                plot=plot_word_alignment,
+                avoid_empty_speech=True,
+            )
+        transcription = transcribe_mlx_cohere(
             model,
             audio,
             language=language,
@@ -2634,9 +2677,11 @@ def load_model(
     backend : str, optional
         Backend to use. One of "openai-whisper" (default), "transformers",
         "crisperwhisper" (vendored CrisperWhisper; CT2 on Linux when available),
-        or "cohere" / "cohere-transcribe" (Cohere Transcribe 2 / Nano).
-        When ``name`` is a Cohere alias (e.g. ``cohere-transcribe-2``) and
-        backend is the default openai-whisper, Cohere is selected automatically.
+        "cohere" / "cohere-transcribe" (Cohere Transcribe 2 / Nano via transformers),
+        or "mlx" / "mlx-cohere" / "mlx-audio" (Cohere via mlx-audio on Apple Silicon).
+        When ``name`` is an MLX alias (e.g. ``cohere-transcribe-2-8bit``) or a
+        Cohere alias (e.g. ``cohere-transcribe-2``) and backend is the default
+        openai-whisper, the matching backend is selected automatically.
     download_root : str, optional
         Root folder to download the model to. If None, use the default download root (typically: ~/.cache)
     in_memory : bool, optional
@@ -2649,8 +2694,15 @@ def load_model(
         is_cohere_model_name,
         load_cohere_model,
     )
+    from whisper_timestamped.mlx_cohere_backend import (
+        is_mlx_backend,
+        is_mlx_cohere_model_name,
+        load_mlx_cohere_model,
+    )
 
-    if backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_cohere_model_name(name):
+    if backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_mlx_cohere_model_name(name):
+        backend = "mlx"
+    elif backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_cohere_model_name(name):
         backend = "cohere"
 
     if backend == "crisperwhisper":
@@ -2658,6 +2710,9 @@ def load_model(
         return load_crisper_model(
             name, device=device, crisper_runtime=crisper_runtime
         )
+
+    if is_mlx_backend(backend):
+        return load_mlx_cohere_model(name, device=device, download_root=download_root)
 
     if backend in ("cohere", "cohere-transcribe"):
         return load_cohere_model(name, device=device, download_root=download_root)
@@ -3239,13 +3294,13 @@ def cli():
                         version=f'{__version__} -- Whisper {whisper.__version__} in {os.path.realpath(os.path.dirname(whisper.__file__))}')
 
     parser.add_argument('audio', help="audio file(s) to transcribe", nargs='+')
-    parser.add_argument('--model', help=f"name of the Whisper model to use. Examples: {', '.join(whisper.available_models())}, or Cohere aliases cohere-transcribe-2 / cohere-transcribe-2-nano", default="small")
+    parser.add_argument('--model', help=f"name of the Whisper model to use. Examples: {', '.join(whisper.available_models())}, Cohere aliases cohere-transcribe-2 / cohere-transcribe-2-nano, or MLX aliases cohere-transcribe-2-8bit / cohere-transcribe-2-mlx", default="small")
     parser.add_argument("--model_dir", default=None, help="the path to save model files; uses ~/.cache/whisper by default", type=str)
     parser.add_argument("--device", default=get_default_device(), help="device to use for PyTorch inference")
-    parser.add_argument("--backend", default=DEFAULT_BACKEND, help="Which backend to use", choices=["openai-whisper", "transformers", "crisperwhisper", "cohere", "cohere-transcribe"], type=str)
+    parser.add_argument("--backend", default=DEFAULT_BACKEND, help="Which backend to use", choices=["openai-whisper", "transformers", "crisperwhisper", "cohere", "cohere-transcribe", "mlx", "mlx-cohere", "mlx-audio"], type=str)
     parser.add_argument("--crisper_mode", default="verbatim", help="CrisperWhisper transcription mode (backend=crisperwhisper only)", choices=["verbatim", "intended"], type=str)
     parser.add_argument("--crisper_runtime", default="auto", help="CrisperWhisper inference runtime: auto (CT2 on Linux/WSL if fork installed, else transformers), ct2, or transformers", choices=["auto", "ct2", "transformers"], type=str)
-    parser.add_argument("--cohere_transcript_mode", default="verbatim", help="Cohere Transcribe 2 mode (backend=cohere only): verbatim keeps fillers; clean removes them", choices=["verbatim", "clean"], type=str)
+    parser.add_argument("--transcript-mode", "--cohere_transcript_mode", dest="cohere_transcript_mode", default="verbatim", help="Cohere / MLX Transcribe 2 mode (backend=cohere or mlx): verbatim keeps fillers; clean removes them", choices=["verbatim", "clean"], type=str)
     parser.add_argument("--output_dir", "-o", default=None, help="directory to save the outputs", type=str)
     valid_formats = ["txt", "vtt", "srt", "tsv", "csv", "json"]
     def str2output_formats(string):

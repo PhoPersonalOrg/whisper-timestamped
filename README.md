@@ -240,6 +240,19 @@ whisper_timestamped AUDIO.wav --model cohere-transcribe-2-nano --backend cohere
 
 `cohere_transcript_mode`: `verbatim` (default, keeps fillers) or `clean`. Pass `language=None` for automatic language detection. Silero/Auditok VAD chunking is supported; word times are offset back to the original timeline.
 
+### Optional MLX Cohere Transcribe 2 backend (Apple Silicon)
+
+On macOS Apple Silicon, quantized [nativ-community Cohere Transcribe 2](https://huggingface.co/nativ-community/cohere-transcribe-2.0-8bit) ports run via [`mlx-audio`](https://github.com/Neywa-Labs/mlx-audio):
+
+```bash
+uv sync --extra mlx
+whisper_timestamped --model cohere-transcribe-2-8bit audio.wav
+# or: --model nativ-community/cohere-transcribe-2.0-8bit --backend mlx
+# transcript mode: --transcript-mode clean   (alias of --cohere_transcript_mode)
+```
+
+Aliases `cohere-transcribe-2-8bit` / `cohere-transcribe-2-mlx` resolve to `nativ-community/cohere-transcribe-2.0-8bit`. Any `nativ-community/cohere-transcribe-2.0*` id (4/5/6-bit, bf16, nano) also works. Requires `darwin` + `arm64`. Other platforms keep using the transformers Cohere extra above.
+
 ### Command line
 
 You can also use `whisper_timestamped` on the command line, similarly to `whisper`. See help with:

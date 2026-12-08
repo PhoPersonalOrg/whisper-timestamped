@@ -27,6 +27,8 @@ from scripts.gui.preferences import (
     DEFAULT_TRANSCRIBE_BACKEND,
     DEFAULT_TRANSCRIBE_MODE,
     DEFAULT_TRANSCRIBE_MODEL,
+    is_cohere_like_backend,
+    transcribe_backend_choices,
 )
 from scripts.transcript_outputs import (
     VERSION_POLICY_FORCE_NEW,
@@ -226,12 +228,12 @@ class TranscribeConfigDialog(QDialog):
 
         # Backend
         self._backend_combo = QComboBox()
-        self._backend_combo.addItem("Cohere Transcribe 2", "cohere")
-        self._backend_combo.addItem("CrisperWhisper", "crisperwhisper")
-        self._backend_combo.addItem("OpenAI Whisper", "openai-whisper")
+        for label, backend_id in transcribe_backend_choices():
+            self._backend_combo.addItem(label, backend_id)
+        ## END for label, backend_id in transcribe_backend_choices()....
         form.addRow("Backend:", self._backend_combo)
 
-        # Model — Cohere uses a fixed dropdown; other backends keep free text.
+        # Model — Cohere/MLX use a fixed dropdown; other backends keep free text.
         initial = initial_model or DEFAULT_TRANSCRIBE_MODEL
         self._model_stack = QStackedWidget()
         self._model_combo = QComboBox()
@@ -240,17 +242,17 @@ class TranscribeConfigDialog(QDialog):
         ## END for model_id in COHERE_MODEL_CHOICES....
         self._model_combo.setEditable(False)
         self._model_edit = QLineEdit(initial)
-        self._model_stack.addWidget(self._model_combo)  # page 0: Cohere
+        self._model_stack.addWidget(self._model_combo)  # page 0: Cohere/MLX
         self._model_stack.addWidget(self._model_edit)  # page 1: other backends
         form.addRow("Model:", self._model_stack)
         self._set_cohere_model_selection(initial)
         # Match stack page to the initial backend before the first change handler
         # so getters/swaps read the right widget (not the Cohere combo default).
-        if (initial_backend or "").strip() in ("cohere", "cohere-transcribe"):
+        if is_cohere_like_backend(initial_backend):
             self._model_stack.setCurrentIndex(0)
         else:
             self._model_stack.setCurrentIndex(1)
-        ## END if initial backend is cohere....
+        ## END if initial backend is cohere-like....
 
         # CrisperWhisper / Cohere mode — create before connecting backend, because
         # setCurrentIndex fires _on_backend_changed immediately.
@@ -377,13 +379,19 @@ class TranscribeConfigDialog(QDialog):
             return
         backend = self._backend_combo.currentData()
         is_crisper = backend == "crisperwhisper"
-        is_cohere = backend in ("cohere", "cohere-transcribe")
-        show_mode = is_crisper or is_cohere
+        is_cohere_like = is_cohere_like_backend(backend)
+        show_mode = is_crisper or is_cohere_like
         self._mode_combo.setVisible(show_mode)
         self._mode_label.setVisible(show_mode)
         current_model = self._current_model_text()
-        if is_cohere:
-            self._mode_label.setText("Cohere Mode:")
+        cohere_like_models = tuple(COHERE_MODEL_CHOICES)
+        if is_cohere_like:
+            mode_label = (
+                "MLX Mode:"
+                if (backend or "").startswith("mlx")
+                else "Cohere Mode:"
+            )
+            self._mode_label.setText(mode_label)
             self._rebuild_mode_combo(["verbatim", "clean"], labels=["Verbatim", "Clean"])
             default_model = DEFAULT_TRANSCRIBE_MODEL
             openai_like = ("medium.en", "medium", "turbo", "large-v3")
@@ -400,12 +408,7 @@ class TranscribeConfigDialog(QDialog):
                 ["verbatim", "intended"], labels=["Verbatim", "Intended"]
             )
             default_model = "turbo"
-            openai_like = (
-                "medium.en",
-                "medium",
-                "cohere-transcribe-2",
-                "cohere-transcribe-2-nano",
-            )
+            openai_like = ("medium.en", "medium") + cohere_like_models
             self._model_edit.setPlaceholderText("turbo, small, medium, large, …")
             if current_model in openai_like or not current_model:
                 current_model = default_model
@@ -414,12 +417,7 @@ class TranscribeConfigDialog(QDialog):
         else:
             # Keep prior mode selection while hidden (prefs round-trip).
             default_model = "medium.en"
-            openai_like = (
-                "turbo",
-                "medium",
-                "cohere-transcribe-2",
-                "cohere-transcribe-2-nano",
-            )
+            openai_like = ("turbo", "medium") + cohere_like_models
             self._model_edit.setPlaceholderText("medium.en, large-v3, …")
             if current_model in openai_like or not current_model:
                 current_model = default_model

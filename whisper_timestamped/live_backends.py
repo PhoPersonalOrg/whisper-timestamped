@@ -1,4 +1,4 @@
-"""Live-mic ASR backends: faster-whisper, CrisperWhisper, and Cohere Transcribe 2.
+"""Live-mic ASR backends: faster-whisper, CrisperWhisper, Cohere, and MLX Cohere.
 
 Each engine exposes ``transcribe_window(audio) -> list[LiveSegment]`` with times
 relative to the provided window (same contract as faster-whisper segments).
@@ -29,10 +29,25 @@ class LiveSegment:
 
 
 def resolve_live_backend_kind(model_name: str) -> str:
-    """Return ``faster-whisper``, ``crisper``, or ``cohere`` for a settings model id."""
+    """Return ``faster-whisper``, ``crisper``, ``cohere``, or ``mlx`` for a model id."""
     name = (model_name or "").strip()
     if not name:
         return "faster-whisper"
+
+    # MLX before Cohere: aliases like cohere-transcribe-2-8bit contain "cohere-transcribe".
+    try:
+        from whisper_timestamped.mlx_cohere_backend import is_mlx_cohere_model_name
+
+        if is_mlx_cohere_model_name(name):
+            return "mlx"
+    except Exception:
+        lower_early = name.lower()
+        if lower_early.startswith("nativ-community/cohere-transcribe-2.0") or lower_early in (
+            "cohere-transcribe-2-mlx",
+            "cohere-transcribe-2-8bit",
+        ):
+            return "mlx"
+
     try:
         from whisper_timestamped.cohere_backend import is_cohere_model_name
 
@@ -218,9 +233,33 @@ class CohereLiveEngine:
         return _segments_from_timestamped_result(result)
 
 
+class MlxCohereLiveEngine:
+    def __init__(self, model_name: str, device: str, cfg: Any):
+        from whisper_timestamped.mlx_cohere_backend import load_mlx_cohere_model
+
+        self.cfg = cfg
+        self.wrapper = load_mlx_cohere_model(model_name, device=device)
+
+    def transcribe_window(self, audio: np.ndarray) -> List[LiveSegment]:
+        from whisper_timestamped.mlx_cohere_backend import transcribe_mlx_cohere
+
+        cfg = self.cfg
+        mode = getattr(cfg, "cohere_transcript_mode", "verbatim") or "verbatim"
+        result = transcribe_mlx_cohere(
+            self.wrapper,
+            audio,
+            language=cfg.language,
+            transcript_mode=mode,
+            verbose=False,
+        )
+        return _segments_from_timestamped_result(result)
+
+
 def create_live_engine(cfg: Any, device: str, compute_type: str):
     """Build the live window engine for ``cfg.model``."""
     kind = resolve_live_backend_kind(cfg.model)
+    if kind == "mlx":
+        return "mlx", MlxCohereLiveEngine(cfg.model, device=device, cfg=cfg)
     if kind == "cohere":
         return "cohere", CohereLiveEngine(cfg.model, device=device, cfg=cfg)
     if kind == "crisper":

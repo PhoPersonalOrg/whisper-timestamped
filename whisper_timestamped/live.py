@@ -5,7 +5,7 @@ import queue
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Deque, Dict, List, Optional, Tuple
@@ -39,9 +39,19 @@ def _startup_mark(label: str, since: float) -> None:
     print(f"[startup] {label}: {time.perf_counter() - since:.3f}s", flush=True)
 
 
+def _default_live_model() -> str:
+    """Prefer MLX Cohere on Apple Silicon; otherwise faster-whisper large-v3."""
+    import platform
+    import sys
+
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        return "cohere-transcribe-2-8bit"
+    return "large-v3"
+
+
 @dataclass
 class LiveConfig:
-    model: str = "large-v3"
+    model: str = field(default_factory=_default_live_model)
     device: Optional[str] = "cuda"  # "cuda"|"cpu"|None(auto)
     compute_type: Optional[str] = None  # "float16"|"int8"|None(auto)
     language: Optional[str] = "en"
@@ -334,15 +344,16 @@ def cli(argv: Optional[List[str]] = None):
     p = argparse.ArgumentParser(
         description=(
             "Near real-time microphone transcription "
-            "(faster-whisper, CrisperWhisper, or Cohere Transcribe 2)"
+            "(faster-whisper, CrisperWhisper, Cohere, or MLX Cohere on Apple Silicon)"
         )
     )
     p.add_argument(
         "--model",
-        default="large-v3",
+        default=_default_live_model(),
         help=(
             "Model id: faster-whisper size (tiny…large-v3-turbo), "
-            "crisperwhisper-turbo, cohere-transcribe-2-nano, or a HF id"
+            "crisperwhisper-turbo, cohere-transcribe-2-nano, "
+            "cohere-transcribe-2-8bit (MLX), or a HF id"
         ),
     )
     p.add_argument("--device", default="cuda", help="cuda or cpu (auto if omitted)")

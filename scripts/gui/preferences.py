@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import platform
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -28,18 +30,64 @@ from whisper_timestamped.recording_formats.completeness import (
 )
 
 # Offline transcription GUI defaults (fresh prefs / empty fallbacks).
-DEFAULT_TRANSCRIBE_BACKEND = "cohere"
-DEFAULT_TRANSCRIBE_MODEL = "cohere-transcribe-2"
+# Apple Silicon defaults to the MLX quantized Cohere port.
+IS_APPLE_SILICON = sys.platform == "darwin" and platform.machine() == "arm64"
+DEFAULT_TRANSCRIBE_BACKEND = "mlx" if IS_APPLE_SILICON else "cohere"
+DEFAULT_TRANSCRIBE_MODEL = (
+    "cohere-transcribe-2-8bit" if IS_APPLE_SILICON else "cohere-transcribe-2"
+)
 DEFAULT_TRANSCRIBE_MODE = "verbatim"
 DEFAULT_EXIT_WHEN_FINISHED = False
+# Model combo for Cohere (transformers) and MLX backends.
 COHERE_MODEL_CHOICES = (
-    "cohere-transcribe-2",
-    "cohere-transcribe-2-nano",
+    (
+        "cohere-transcribe-2-8bit",
+        "cohere-transcribe-2-mlx",
+        "cohere-transcribe-2",
+        "cohere-transcribe-2-nano",
+    )
+    if IS_APPLE_SILICON
+    else (
+        "cohere-transcribe-2",
+        "cohere-transcribe-2-nano",
+    )
 )
 COHERE_MODEL_PLACEHOLDER = (
-    "cohere-transcribe-2 or cohere-transcribe-2-nano "
-    "(or CohereLabs/cohere-transcribe-2.0[-nano])"
+    "cohere-transcribe-2-8bit / cohere-transcribe-2 "
+    "(or nativ-community / CohereLabs HF ids)"
+    if IS_APPLE_SILICON
+    else (
+        "cohere-transcribe-2 or cohere-transcribe-2-nano "
+        "(or CohereLabs/cohere-transcribe-2.0[-nano])"
+    )
 )
+# Backends that use the Cohere/MLX model combo + verbatim/clean mode.
+COHERE_LIKE_BACKENDS = (
+    "cohere",
+    "cohere-transcribe",
+    "mlx",
+    "mlx-cohere",
+    "mlx-audio",
+)
+
+
+def is_cohere_like_backend(backend: str | None) -> bool:
+    return (backend or "").strip() in COHERE_LIKE_BACKENDS
+
+
+def transcribe_backend_choices() -> tuple[tuple[str, str], ...]:
+    """``(label, backend_id)`` rows for the GUI backend combo (platform-aware)."""
+    rows: list[tuple[str, str]] = []
+    if IS_APPLE_SILICON:
+        rows.append(("MLX Cohere (Apple Silicon)", "mlx"))
+    rows.extend(
+        [
+            ("Cohere Transcribe 2", "cohere"),
+            ("CrisperWhisper", "crisperwhisper"),
+            ("OpenAI Whisper", "openai-whisper"),
+        ]
+    )
+    return tuple(rows)
 
 
 def _settings() -> QSettings:

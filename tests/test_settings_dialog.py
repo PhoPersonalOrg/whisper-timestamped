@@ -165,7 +165,7 @@ class TestTranscribeConfigDialog(unittest.TestCase):
         self.assertEqual(dlg.backend(), DEFAULT_TRANSCRIBE_BACKEND)
         self.assertEqual(dlg.model_name(), DEFAULT_TRANSCRIBE_MODEL)
         self.assertEqual(dlg.crisper_mode(), DEFAULT_TRANSCRIBE_MODE)
-        self.assertEqual(dlg._backend_combo.itemData(0), "cohere")
+        self.assertEqual(dlg._backend_combo.itemData(0), DEFAULT_TRANSCRIBE_BACKEND)
         self.assertEqual(dlg._model_stack.currentIndex(), 0)
         combo_models = [
             dlg._model_combo.itemData(i) for i in range(dlg._model_combo.count())
@@ -212,7 +212,7 @@ class TestTranscribeConfigDialog(unittest.TestCase):
         )
         self.assertEqual(dlg.transcribe_backend(), DEFAULT_TRANSCRIBE_BACKEND)
         self.assertEqual(dlg.transcribe_model(), DEFAULT_TRANSCRIBE_MODEL)
-        self.assertEqual(dlg._backend_combo.itemData(0), "cohere")
+        self.assertEqual(dlg._backend_combo.itemData(0), DEFAULT_TRANSCRIBE_BACKEND)
         self.assertEqual(dlg._model_stack.currentIndex(), 0)
         combo_models = [
             dlg._model_combo.itemData(i) for i in range(dlg._model_combo.count())
