@@ -1,5 +1,6 @@
 from typing import Dict, List, Tuple, Optional, Callable, Union, Any
 from pathlib import Path
+import json
 import pylsl
 import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox, filedialog
@@ -48,6 +49,17 @@ LIVE_MODEL_CHOICES = [
     "cohere-transcribe-2-nano",
     "cohere-transcribe-2",
 ]
+
+# User-editable LiveConfig fields persisted across app restarts.
+_PERSISTED_TRANSCRIPTION_KEYS = (
+    "model",
+    "language",
+    "device",
+    "vad_filter",
+    "chunk_length_s",
+    "step_s",
+    "write_audio_wav",
+)
 
 
 class LiveWhisperTranscriptionAppMixin:
@@ -172,6 +184,82 @@ class LiveWhisperTranscriptionAppMixin:
     #                           Live Transcription Methods                         #
     # ---------------------------------------------------------------------------- #
 
+    def get_transcription_settings_path(self) -> Path:
+        """JSON file used to remember Transcription Settings across restarts."""
+        return Path("transcription_settings.json")
+
+    def transcription_settings_to_dict(self) -> Dict[str, Any]:
+        """Serialize user-editable live transcription fields."""
+        cfg = self.transcription_config
+        if cfg is None:
+            return {}
+        return {
+            "model": cfg.model,
+            "language": cfg.language,
+            "device": cfg.device,
+            "vad_filter": bool(cfg.vad_filter),
+            "chunk_length_s": float(cfg.chunk_length_s),
+            "step_s": float(cfg.step_s),
+            "write_audio_wav": bool(cfg.write_audio_wav),
+        }
+
+    def apply_transcription_settings_dict(self, data: Dict[str, Any]) -> None:
+        """Apply a previously saved settings dict onto ``transcription_config``."""
+        cfg = self.transcription_config
+        if cfg is None or not data:
+            return
+        if "model" in data and data["model"]:
+            cfg.model = str(data["model"]).strip()
+        if "language" in data:
+            lang = data["language"]
+            cfg.language = (str(lang).strip() or None) if lang is not None else None
+        if "device" in data:
+            dev = data["device"]
+            if dev is None or str(dev).strip().lower() in ("", "auto"):
+                cfg.device = None
+            else:
+                cfg.device = str(dev).strip()
+        if "vad_filter" in data:
+            cfg.vad_filter = bool(data["vad_filter"])
+        if "chunk_length_s" in data:
+            try:
+                cfg.chunk_length_s = float(data["chunk_length_s"])
+            except (TypeError, ValueError):
+                pass
+        if "step_s" in data:
+            try:
+                cfg.step_s = float(data["step_s"])
+            except (TypeError, ValueError):
+                pass
+        if "write_audio_wav" in data:
+            cfg.write_audio_wav = bool(data["write_audio_wav"])
+
+    def load_transcription_settings(self) -> Dict[str, Any]:
+        """Load persisted transcription settings; missing file returns {}."""
+        path = self.get_transcription_settings_path()
+        if not path.exists():
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            return {k: data[k] for k in _PERSISTED_TRANSCRIPTION_KEYS if k in data}
+        except Exception as e:
+            print(f"Error loading transcription settings: {e}")
+            return {}
+
+    def save_transcription_settings(self) -> None:
+        """Persist current Transcription Settings to disk."""
+        if self.transcription_config is None:
+            return
+        path = self.get_transcription_settings_path()
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self.transcription_settings_to_dict(), f, indent=2)
+        except Exception as e:
+            print(f"Error saving transcription settings: {e}")
+
     def setup_transcription_config(self):
         """Setup default transcription configuration
 
@@ -203,6 +291,13 @@ class LiveWhisperTranscriptionAppMixin:
             # hotwords / initial_prompt / emission_corrector: inject from the app
             # (e.g. PhoLog domain_vocabulary) — no domain defaults in this package.
         )
+        saved = self.load_transcription_settings()
+        if saved:
+            self.apply_transcription_settings_dict(saved)
+            print(
+                f"Loaded transcription settings: model={self.transcription_config.model!r}, "
+                f"device={self.transcription_config.device!r}"
+            )
 
 
     @property
@@ -576,6 +671,7 @@ class LiveWhisperTranscriptionAppMixin:
             self.transcription_config.chunk_length_s = chunk_var.get()
             self.transcription_config.step_s = step_var.get()
             self.transcription_config.write_audio_wav = save_audio_var.get()
+            self.save_transcription_settings()
             settings_window.destroy()
 
         ttk.Button(button_frame, text="Save", command=save_settings).pack(side=tk.RIGHT, padx=(5, 0))
