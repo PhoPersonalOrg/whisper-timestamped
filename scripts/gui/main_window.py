@@ -116,6 +116,7 @@ from scripts.gui.transcript_viewer import (
     CompareTranscriptsDialog,
     TranscriptViewerDialog,
 )
+from scripts.gui.resource_monitor import sample_resources
 from scripts.gui.transcribe_worker import TranscribeWorker
 from scripts.gui.tray import TrayController
 from scripts.transcript_outputs import (
@@ -571,6 +572,14 @@ class MainWindow(QMainWindow):
         self.setStatusBar(status_bar)
         self._status_label = QLabel()
         status_bar.addPermanentWidget(self._status_label)
+        self._resource_label = QLabel()
+        self._resource_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        status_bar.addPermanentWidget(self._resource_label)
+        self._resource_timer = QTimer(self)
+        self._resource_timer.setInterval(1000)
+        self._resource_timer.timeout.connect(self._refresh_resource_label)
 
 
     # ── Signal Connections ───────────────────────────────────────────────────
@@ -2029,6 +2038,7 @@ class MainWindow(QMainWindow):
         self._transcribe_all_btn.setEnabled(False)
         self._cancel_transcribe_btn.setEnabled(True)
         self._status_label.setText(f"Transcribing 0/{self._transcribe_batch_n}…")
+        self._start_resource_monitor()
         self._update_tray_tooltip()
 
 
@@ -2163,6 +2173,7 @@ class MainWindow(QMainWindow):
         self._transcribe_btn.setEnabled(True)
         self._transcribe_all_btn.setEnabled(True)
         self._cancel_transcribe_btn.setEnabled(False)
+        self._stop_resource_monitor()
         self._requeue_leftover_auto_jobs()
         self._model.clear_all_job_state()
         self._transcribe_current_name = ""
@@ -2197,6 +2208,7 @@ class MainWindow(QMainWindow):
         self._transcribe_btn.setEnabled(True)
         self._transcribe_all_btn.setEnabled(True)
         self._cancel_transcribe_btn.setEnabled(False)
+        self._stop_resource_monitor()
         self._requeue_leftover_auto_jobs()
         self._model.clear_all_job_state()
         self._status_label.setText(f"Transcription error: {msg}")
@@ -3061,6 +3073,22 @@ class MainWindow(QMainWindow):
             f"{total} recordings  │  ✓ {transcribed} transcribed  │  "
             f"⏳ {pending} pending  │  ✕ {duplicate} duplicates"
         )
+
+
+    def _refresh_resource_label(self) -> None:
+        self._resource_label.setText(sample_resources())
+
+
+    def _start_resource_monitor(self) -> None:
+        self._refresh_resource_label()
+        if not self._resource_timer.isActive():
+            self._resource_timer.start()
+
+
+    def _stop_resource_monitor(self) -> None:
+        if self._resource_timer.isActive():
+            self._resource_timer.stop()
+        self._resource_label.clear()
 
 
     # -- Cleanup ---------------------------------------------------------------
