@@ -131,11 +131,6 @@ from whisper_timestamped.recording_formats.completeness import (
 )
 from whisper_timestamped.recording_formats.registry import get_format
 
-from scripts.iOSWhisperAppHelpers.extract_m4a_creation_times import (
-    move_duplicates_to_dup_dir,
-)
-
-
 def _format_time(seconds: float) -> str:
     """Format seconds as HH:MM:SS for the playback scrubber."""
     try:
@@ -368,8 +363,11 @@ class MainWindow(QMainWindow):
         self._table.setAlternatingRowColors(True)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self._table.setSortingEnabled(True)
-        self._sort_table_by_created_newest_first()
+        # Keep Qt sorting off until after data load. Enabling it with a large
+        # model makes QSortFilterProxyModel invoke Python lessThan on every
+        # reset (~minutes for 50k rows). Default newest-first order is applied
+        # in pandas via ``_sort_table_by_created_newest_first``.
+        self._table.setSortingEnabled(False)
         self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._table.customContextMenuRequested.connect(self._on_table_context_menu)
         self._table.doubleClicked.connect(self._on_table_double_click)
@@ -601,13 +599,15 @@ class MainWindow(QMainWindow):
         self._sync_exit_when_finished_checkbox()
         self._update_window_title()
         if any(s.csv_path and Path(s.csv_path).is_file() for s in self._sources.values()):
-            self._reload_merged_data()
+            # Defer CSV merge/sort until the event loop so the window can show
+            # immediately instead of blocking MainWindow construction.
             names = ", ".join(
                 Path(s.csv_path).name
                 for s in self._sources.values()
                 if s.csv_path and Path(s.csv_path).is_file()
             )
-            self._status_label.setText(f"Restored {names}")
+            self._status_label.setText(f"Loading {names}…")
+            QTimer.singleShot(0, self._reload_restored_filelists)
         else:
             self._status_label.setText(
                 "Ready — Open Config, Scan Audio Dir, or Load CSV to get started"
@@ -1522,8 +1522,24 @@ class MainWindow(QMainWindow):
         ## END if watch_enabled....
 
 
+    def _reload_restored_filelists(self) -> None:
+        """Finish deferred startup restore of the last filelist CSVs."""
+        self._reload_merged_data()
+        names = ", ".join(
+            Path(s.csv_path).name
+            for s in self._sources.values()
+            if s.csv_path and Path(s.csv_path).is_file()
+        )
+        if names:
+            self._status_label.setText(f"Restored {names}")
+        ## END if names....
+
+
     def _reload_merged_data(self) -> None:
         """Re-merge all loaded CSVs and update the table model."""
+        # Disable Qt sorting around model reset — proxy re-sort on 50k+ rows
+        # freezes the UI for minutes via Python lessThan callbacks.
+        self._table.setSortingEnabled(False)
         entries = sources_to_loaded_csv_entries(self._sources, enabled_only=True)
         df = merge_source_csvs(entries)
         self._model.set_dataframe(df)
@@ -1544,9 +1560,10 @@ class MainWindow(QMainWindow):
         self._format_combo.blockSignals(False)
 
         self._auto_size_columns()
+        # Defer disk-heavy follow-ups so the window can appear first.
         QTimer.singleShot(0, self._auto_size_columns)
-        self._start_transcript_discovery()
-        self._start_waveform_prefetch()
+        QTimer.singleShot(0, self._start_transcript_discovery)
+        QTimer.singleShot(0, self._start_waveform_prefetch)
 
 
     def _discovery_jobs_from_model(self) -> List[dict]:
@@ -1666,18 +1683,25 @@ class MainWindow(QMainWindow):
 
 
     def _sort_table_by_created_newest_first(self) -> None:
-        """Default table order: newest recording dates first, empty dates last."""
-        try:
-            created_col = DISPLAY_COLUMNS.index("extracted_creation_time")
-        except ValueError:
-            return
-        self._table.sortByColumn(created_col, Qt.SortOrder.DescendingOrder)
+        """Default table order: newest recording dates first, empty dates last.
+
+        Uses an in-DataFrame pandas reorder instead of QSortFilterProxyModel's
+        Python ``lessThan`` (hundreds of thousands of binding calls on large
+        filelists freeze startup for minutes).
+        """
+        self._table.setSortingEnabled(False)
+        self._model.sort_by_created_newest_first()
 
 
     def _auto_size_columns(self) -> None:
         """Auto-size table columns to fit both header names and cell contents."""
-        self._table.resizeColumnsToContents()
         header = self._table.horizontalHeader()
+        if header is not None:
+            # Cap rows inspected; full-table ResizeToContents is unusable at 50k+.
+            header.setResizeContentsPrecision(64)
+        ## END if header....
+
+        self._table.resizeColumnsToContents()
         if header is not None:
             if header.sectionSize(0) < 36:
                 header.resizeSection(0, 36)
@@ -2653,6 +2677,10 @@ class MainWindow(QMainWindow):
             else:
                 continue
 
+            from scripts.iOSWhisperAppHelpers.extract_m4a_creation_times import (
+                move_duplicates_to_dup_dir,
+            )
+
             moved, skipped, fail = move_duplicates_to_dup_dir(source_df, audio_dir)
             # Save updated CSV
             source_df.to_csv(csv_path, index=False, encoding="utf-8")
@@ -2831,15 +2859,29 @@ class MainWindow(QMainWindow):
 
 
     def _waveform_paths_from_model(self) -> List[Path]:
+        """Collect media paths for background peak prefetch.
+
+        Skips per-row ``is_file`` probes here — those are ~50k disk hits on
+        restore and can stall the GUI for minutes on large filelists. Missing
+        files are skipped later inside the prefetch worker.
+        """
         df = self._model.get_dataframe()
         if df.empty or "full_path" not in df.columns:
             return []
         paths: List[Path] = []
         seen: Set[str] = set()
         for val in df["full_path"]:
-            path = self._resolve_media_path(val)
-            if path is None:
+            if pd.isna(val) or not str(val).strip():
                 continue
+            path = Path(str(val).strip())
+            if str(path).startswith("/mnt/"):
+                m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", str(path))
+                if m:
+                    path = Path(f"{m.group(1).upper()}:/{m.group(2)}")
+                ## END if wsl match....
+
+            ## END if /mnt/....
+
             key = str(path)
             if key in seen:
                 continue

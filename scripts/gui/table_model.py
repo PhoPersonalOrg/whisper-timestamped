@@ -33,6 +33,13 @@ def parse_created_datetime(value: Any) -> Optional[datetime]:
     """Parse a filelist creation timestamp into naive local wall-clock time."""
     if value is None:
         return None
+    if isinstance(value, datetime):
+        dt = value
+        if getattr(dt, "tzinfo", None) is not None:
+            return dt.astimezone().replace(tzinfo=None)
+        return dt
+    ## END if datetime....
+
     try:
         if pd.isna(value):
             return None
@@ -50,6 +57,55 @@ def parse_created_datetime(value: Any) -> Optional[datetime]:
     ## END if tzinfo....
 
     return dt
+
+
+def _created_sort_key_from_datetime(dt: Optional[datetime]) -> str:
+    """Stable lexicographic key for Qt sorting (empty = undated)."""
+    if dt is None:
+        return ""
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def cache_created_time_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Materialize parsed created-time caches used by display / sort roles.
+
+    Avoids calling ``pd.to_datetime`` from ``data()`` / ``lessThan`` during
+    large sorts (100k+ rows).
+    """
+    if df.empty:
+        df["_created_dt"] = pd.Series(dtype="object")
+        df["_created_sort_key"] = pd.Series(dtype="object")
+        df["_created_display"] = pd.Series(dtype="object")
+        return df
+    ## END if empty....
+
+    raw = df["extracted_creation_time"] if "extracted_creation_time" in df.columns else ""
+    parsed = pd.to_datetime(raw, errors="coerce", utc=False)
+    created_dt: List[Optional[datetime]] = []
+    sort_keys: List[str] = []
+    displays: List[str] = []
+    for value in parsed:
+        if pd.isna(value):
+            created_dt.append(None)
+            sort_keys.append("")
+            displays.append("")
+            continue
+        ## END if na....
+
+        dt = value.to_pydatetime() if hasattr(value, "to_pydatetime") else value
+        if getattr(dt, "tzinfo", None) is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        ## END if tzinfo....
+
+        created_dt.append(dt)
+        sort_keys.append(_created_sort_key_from_datetime(dt))
+        displays.append(format_created_display(dt))
+    ## END for value in parsed....
+
+    df["_created_dt"] = created_dt
+    df["_created_sort_key"] = sort_keys
+    df["_created_display"] = displays
+    return df
 
 
 def format_created_display(value: Any) -> str:
@@ -231,8 +287,12 @@ def merge_source_csvs(entries: Iterable[tuple]) -> pd.DataFrame:
 
     *entries* items are ``(source_id, format_id, csv_path)`` or
     ``(format_id, csv_path)`` (legacy 2-tuple).
+
+    Duplicate ``csv_path`` values (same file attached to multiple sources) are
+    loaded once so restore does not double the table.
     """
     frames: List[pd.DataFrame] = []
+    seen_paths: set[str] = set()
     for entry in entries:
         if len(entry) == 3:
             _source_id, format_id, csv_path = entry
@@ -241,8 +301,18 @@ def merge_source_csvs(entries: Iterable[tuple]) -> pd.DataFrame:
         else:
             continue
         path = Path(csv_path)
-        if path.is_file():
-            frames.append(load_format_csv(path, str(format_id)))
+        try:
+            key = str(path.resolve()) if path.is_file() else ""
+        except OSError:
+            key = str(path) if path.is_file() else ""
+        ## END try resolve....
+
+        if not key or key in seen_paths:
+            continue
+        ## END if missing or duplicate path....
+
+        seen_paths.add(key)
+        frames.append(load_format_csv(path, str(format_id)))
     ## END for entry in entries....
 
     if not frames:
@@ -294,6 +364,7 @@ class RecordingTableModel(QAbstractTableModel):
 
         # Compute status column
         self._df["status"] = self._df.apply(compute_status, axis=1)
+        cache_created_time_columns(self._df)
         self.endResetModel()
         self.data_changed_signal.emit()
 
@@ -449,6 +520,10 @@ class RecordingTableModel(QAbstractTableModel):
         new_index = 0 if self._df.empty else int(self._df.index.max()) + 1
         values: Dict[str, Any] = {col: "" for col in self._df.columns}
         values.update(row)
+        dt = parse_created_datetime(values.get("extracted_creation_time", ""))
+        values["_created_dt"] = dt
+        values["_created_sort_key"] = _created_sort_key_from_datetime(dt)
+        values["_created_display"] = format_created_display(dt)
         visual = len(self._df)
         self.beginInsertRows(QModelIndex(), visual, visual)
         self._df.loc[new_index] = values
@@ -472,14 +547,27 @@ class RecordingTableModel(QAbstractTableModel):
 
         # Recompute persisted status; keep in-flight overlay unless transcripts landed
         self._df.at[df_index, "status"] = compute_status(self._df.loc[df_index])
+        if "extracted_creation_time" in updates:
+            dt = parse_created_datetime(self._df.at[df_index, "extracted_creation_time"])
+            self._df.at[df_index, "_created_dt"] = dt
+            self._df.at[df_index, "_created_sort_key"] = _created_sort_key_from_datetime(dt)
+            self._df.at[df_index, "_created_display"] = format_created_display(dt)
+        ## END if created time updated....
+
         if has_transcript_path_values(self._df.loc[df_index]):
             self._job_state.pop(int(df_index), None)
         self._emit_row_changed(int(df_index))
 
 
     def get_dataframe(self) -> pd.DataFrame:
-        """Return a copy of the backing DataFrame."""
-        return self._df.copy()
+        """Return a copy of the backing DataFrame (without GUI-only caches)."""
+        out = self._df.copy()
+        drop_cols = [c for c in ("_created_dt", "_created_sort_key", "_created_display") if c in out.columns]
+        if drop_cols:
+            out = out.drop(columns=drop_cols)
+        ## END if drop_cols....
+
+        return out
 
 
     def get_row_data(self, row: int) -> Optional[pd.Series]:
@@ -552,8 +640,14 @@ class RecordingTableModel(QAbstractTableModel):
                     return Path(val).name
                 return ""
             if col_name == "extracted_creation_time":
+                cached = self._df.iloc[row].get("_created_display", None)
+                if cached is not None and str(cached) != "":
+                    return str(cached)
                 return format_created_display(raw_value)
             if col_name == "ago":
+                cached_dt = self._df.iloc[row].get("_created_dt", None)
+                if cached_dt is not None and not (isinstance(cached_dt, float) and pd.isna(cached_dt)):
+                    return format_created_ago(cached_dt)
                 return format_created_ago(self._df.iloc[row].get("extracted_creation_time", ""))
             if pd.isna(raw_value):
                 return ""
@@ -561,8 +655,11 @@ class RecordingTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.UserRole:
             if col_name in ("extracted_creation_time", "ago"):
+                cached = self._df.iloc[row].get("_created_sort_key", None)
+                if cached is not None:
+                    return str(cached)
                 dt = parse_created_datetime(self._df.iloc[row].get("extracted_creation_time", ""))
-                return dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else ""
+                return _created_sort_key_from_datetime(dt)
             if pd.isna(raw_value):
                 return ""
             return str(raw_value)
@@ -618,8 +715,11 @@ class RecordingTableModel(QAbstractTableModel):
                 full_path = self._df.iloc[row].get("full_path", "")
                 return str(full_path) if pd.notna(full_path) else ""
             if col_name in ("extracted_creation_time", "ago"):
+                cached = self._df.iloc[row].get("_created_sort_key", None)
+                if cached is not None and str(cached):
+                    return str(cached)
                 dt = parse_created_datetime(self._df.iloc[row].get("extracted_creation_time", ""))
-                return dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else ""
+                return _created_sort_key_from_datetime(dt) or None
             return None
 
         if role == Qt.ItemDataRole.TextAlignmentRole:
@@ -676,6 +776,33 @@ class RecordingTableModel(QAbstractTableModel):
         if "format_id" not in self._df.columns:
             return []
         return sorted(self._df["format_id"].dropna().unique().tolist())
+
+
+    def sort_by_created_newest_first(self) -> None:
+        """Reorder rows by created time in pandas (avoids slow Qt lessThan).
+
+        Dated rows newest-first; undated / empty timestamps stay at the bottom.
+        """
+        if self._df.empty:
+            return
+        if "_created_sort_key" not in self._df.columns:
+            cache_created_time_columns(self._df)
+        ## END if cache missing....
+
+        work = self._df.copy()
+        work["__sort_key"] = work["_created_sort_key"].fillna("").astype(str)
+        work["__has_date"] = work["__sort_key"] != ""
+        work["__idx"] = work.index.astype(int)
+        work = work.sort_values(
+            by=["__has_date", "__sort_key", "__idx"],
+            ascending=[False, False, False],
+            kind="mergesort",
+        )
+        work = work.drop(columns=["__sort_key", "__has_date", "__idx"])
+        self.beginResetModel()
+        self._df = work
+        self.endResetModel()
+        self.data_changed_signal.emit()
 
 
     def column_name(self, column: int) -> str:
