@@ -34,10 +34,8 @@ def _import_live_transcription():
     return LiveTranscriber, LiveConfig
 
 
-# faster-whisper sizes for live mic, plus batch/offline backends listed for
-# discoverability (live Start rejects them with a clear message).
-# Use ``crisperwhisper-turbo`` (not bare ``turbo``) so it is not confused with
-# OpenAI / faster-whisper ``large-v3-turbo``.
+# Live mic model ids. Use ``crisperwhisper-turbo`` (not bare ``turbo``) so it is
+# not confused with OpenAI / faster-whisper ``large-v3-turbo``.
 LIVE_MODEL_CHOICES = [
     "tiny",
     "base",
@@ -50,62 +48,6 @@ LIVE_MODEL_CHOICES = [
     "cohere-transcribe-2-nano",
     "cohere-transcribe-2",
 ]
-
-_CRISPER_LIVE_ALIASES = {
-    "crisperwhisper-turbo",
-    "crisper-turbo",
-    "crisperwhisper-turbo_pro",
-    "nyralabs/crisperwhisper2.0_turbo",
-    "nyralabs/crisperwhisper2.0_turbo_pro",
-}
-
-
-def _is_crisper_live_model_name(name: str) -> bool:
-    """True for CrisperWhisper ids/aliases shown in live settings (batch-only today)."""
-    if not name or not isinstance(name, str):
-        return False
-    key = name.strip()
-    lower = key.lower()
-    if lower in _CRISPER_LIVE_ALIASES:
-        return True
-    if lower.startswith("crisperwhisper-") or lower.startswith("crisper-"):
-        return True
-    if "crisperwhisper2.0" in lower.replace("_", "").replace("-", ""):
-        # e.g. nyralabs/CrisperWhisper2.0_turbo
-        return "crisperwhisper" in lower
-    if lower.startswith("nyralabs/crisperwhisper"):
-        return True
-    return False
-
-
-def _is_live_unsupported_model(name: str) -> bool:
-    """True when ``name`` cannot be loaded by the live faster-whisper path."""
-    if _is_crisper_live_model_name(name):
-        return True
-    try:
-        from whisper_timestamped.cohere_backend import is_cohere_model_name
-
-        if is_cohere_model_name(name):
-            return True
-    except Exception:
-        if "cohere-transcribe" in (name or "").lower():
-            return True
-    return False
-
-
-def _live_unsupported_model_kind(name: str) -> str:
-    """Short label for error/confirm dialogs: 'CrisperWhisper', 'Cohere', or 'This'."""
-    if _is_crisper_live_model_name(name):
-        return "CrisperWhisper"
-    try:
-        from whisper_timestamped.cohere_backend import is_cohere_model_name
-
-        if is_cohere_model_name(name):
-            return "Cohere Transcribe 2"
-    except Exception:
-        if "cohere-transcribe" in (name or "").lower():
-            return "Cohere Transcribe 2"
-    return "This"
 
 
 class LiveWhisperTranscriptionAppMixin:
@@ -472,20 +414,6 @@ class LiveWhisperTranscriptionAppMixin:
         if not self.transcription_config:
             self.setup_transcription_config()
 
-        model_name = getattr(self.transcription_config, "model", "") or ""
-        if _is_live_unsupported_model(model_name):
-            kind = _live_unsupported_model_kind(model_name)
-            msg = (
-                f"Model {model_name!r} is {kind}, which is batch/offline only. "
-                "For live mic, choose a Whisper size (e.g. large-v3 or large-v3-turbo). "
-                "Use process_recordings / the ARM GUI (Crisper or Cohere) for batch."
-            )
-            if silent:
-                print(f"start_live_transcription(): {msg}")
-            else:
-                messagebox.showerror("Unsupported for live", msg)
-            return
-
         session_name = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.transcription_config.session_name = session_name
 
@@ -576,7 +504,7 @@ class LiveWhisperTranscriptionAppMixin:
         main_frame = ttk.Frame(settings_window, padding="10")
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        # Model selection (Whisper for live; Crisper/Cohere listed but batch-only)
+        # Model selection (faster-whisper, CrisperWhisper, or Cohere)
         ttk.Label(main_frame, text="Model:").pack(anchor=tk.W, pady=(0, 5))
         current_model = self.transcription_config.model or "large-v3"
         model_values = list(LIVE_MODEL_CHOICES)
@@ -594,9 +522,9 @@ class LiveWhisperTranscriptionAppMixin:
         ttk.Label(
             main_frame,
             text=(
-                "Live mic uses faster-whisper (tiny…large-v3-turbo). "
-                "crisperwhisper-turbo and Cohere Transcribe 2 / Nano are "
-                "batch/offline only."
+                "Live mic: faster-whisper (tiny…large-v3-turbo), "
+                "crisperwhisper-turbo, or Cohere Transcribe 2 / Nano. "
+                "Crisper/Cohere load heavier weights; first start may take longer."
             ),
             font=("TkDefaultFont", 8),
             wraplength=390,
@@ -641,19 +569,6 @@ class LiveWhisperTranscriptionAppMixin:
 
         def save_settings():
             chosen = (model_var.get() or "").strip()
-            if _is_live_unsupported_model(chosen):
-                kind = _live_unsupported_model_kind(chosen)
-                proceed = messagebox.askokcancel(
-                    f"{kind} is batch-only",
-                    f"{chosen!r} cannot run on the live mic (faster-whisper).\n\n"
-                    "Save anyway? Live Start will refuse this model until you "
-                    "pick a Whisper size (e.g. large-v3).\n\n"
-                    "For CrisperWhisper / Cohere, use batch: "
-                    "process_recordings_with_domain or the ARM GUI.",
-                    parent=settings_window,
-                )
-                if not proceed:
-                    return
             self.transcription_config.model = chosen or "large-v3"
             self.transcription_config.language = language_var.get() or None
             self.transcription_config.device = device_var.get() if device_var.get() != "auto" else None

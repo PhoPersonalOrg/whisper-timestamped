@@ -64,6 +64,10 @@ class LiveConfig:
     hotwords: Optional[List[str]] = None
     initial_prompt: Optional[str] = None
     emission_corrector: Optional[Callable[[Dict], Dict]] = None
+    # Used when model is CrisperWhisper / Cohere (ignored by faster-whisper).
+    crisper_mode: str = "verbatim"
+    crisper_runtime: str = "auto"
+    cohere_transcript_mode: str = "verbatim"
 
 
 class RingBuffer:
@@ -113,12 +117,18 @@ class LiveTranscriber:
         self._resolved_device = cfg.device or ("cuda" if TORCH_AVAILABLE and torch.cuda.is_available() else "cpu")
         self._resolved_compute_type = cfg.compute_type or ("float16" if self._resolved_device == "cuda" else "int8")
 
-        _t_import = time.perf_counter()
-        from faster_whisper import WhisperModel
-        _startup_mark("import faster_whisper", _t_import)
         _t_model = time.perf_counter()
-        self.model = WhisperModel(self.cfg.model, device=self._resolved_device, compute_type=self._resolved_compute_type)
-        _startup_mark(f"WhisperModel({self.cfg.model!r}) construct", _t_model)
+        from whisper_timestamped.live_backends import create_live_engine
+
+        self._backend_kind, self._engine = create_live_engine(
+            cfg, device=self._resolved_device, compute_type=self._resolved_compute_type
+        )
+        # Keep ``self.model`` for any external code that peeked at WhisperModel
+        self.model = getattr(self._engine, "model", getattr(self._engine, "wrapper", None))
+        _startup_mark(
+            f"live engine {self._backend_kind!r} ({self.cfg.model!r}) construct",
+            _t_model,
+        )
 
         self.recording_start_time = datetime.now()
         self._stop_event = threading.Event()
@@ -219,63 +229,21 @@ class LiveTranscriber:
             # Compute absolute offset of the start of this window
             window_start_abs_sec = max(0.0, (samples_written - len(audio)) / sample_rate)
 
-            # Run inference on the window tail
-            # We want word timestamps for robust dedup
-            transcribe_kwargs = dict(
-                language=self.cfg.language,
-                beam_size=self.cfg.beam_size,
-                vad_filter=self.cfg.vad_filter,
-                temperature=self.cfg.temperature,
-                word_timestamps=self.cfg.word_timestamps,
-                no_speech_threshold=self.cfg.no_speech_threshold,
-                condition_on_previous_text=True,
-            )
-            if self.cfg.initial_prompt:
-                transcribe_kwargs["initial_prompt"] = self.cfg.initial_prompt
-            if self.cfg.hotwords:
-                # faster-whisper accepts a space-joined string in recent versions
-                transcribe_kwargs["hotwords"] = " ".join(self.cfg.hotwords)
-
+            # Run inference on the window tail (faster-whisper / Crisper / Cohere)
             try:
-                segments, info = self.model.transcribe(audio, **transcribe_kwargs)
-            except TypeError:
-                # Fallback for older faster-whisper versions that don't support some kwargs
-                for drop_key in (
-                    "hotwords",
-                    "initial_prompt",
-                    "condition_on_previous_text",
-                    "no_speech_threshold",
-                ):
-                    transcribe_kwargs.pop(drop_key, None)
-                    try:
-                        segments, info = self.model.transcribe(audio, **transcribe_kwargs)
-                        break
-                    except TypeError:
-                        continue
-                else:
-                    try:
-                        segments, info = self.model.transcribe(
-                            audio,
-                            language=self.cfg.language,
-                            beam_size=self.cfg.beam_size,
-                            vad_filter=self.cfg.vad_filter,
-                            temperature=self.cfg.temperature,
-                            word_timestamps=self.cfg.word_timestamps,
-                        )
-                    except Exception:
-                        continue
+                segments = self._engine.transcribe_window(audio)
             except Exception:
                 continue
 
             new_emissions: List[dict] = []
-            for seg in segments:  # seg is faster_whisper.transcribe.Segment
-                # faster-whisper segment times are relative to provided audio
+            for seg in segments:
+                # Segment times are relative to the provided audio window
                 seg_start = window_start_abs_sec + max(0.0, float(seg.start))
                 seg_end = window_start_abs_sec + max(0.0, float(seg.end))
 
                 new_words = []
                 max_new_end = self._last_emitted_time
-                if getattr(seg, "words", None):
+                if seg.words:
                     for w in seg.words:
                         w_start = window_start_abs_sec + float(w.start)
                         w_end = window_start_abs_sec + float(w.end)
@@ -286,7 +254,7 @@ class LiveTranscriber:
                                 "text": w.word,
                                 "start": w_start,
                                 "end": w_end,
-                                "probability": getattr(w, "probability", None),
+                                "probability": w.probability,
                             }
                         )
                         if w_end > max_new_end:
@@ -295,7 +263,13 @@ class LiveTranscriber:
                     # Fallback to segment-level if no words available
                     if seg_end <= self._last_emitted_time + 0.02:
                         continue
-                    new_words.append({"text": seg.text.strip(), "start": seg_start, "end": seg_end})
+                    new_words.append(
+                        {
+                            "text": (seg.text or "").strip(),
+                            "start": seg_start,
+                            "end": seg_end,
+                        }
+                    )
                     max_new_end = max(max_new_end, seg_end)
 
                 if not new_words:
@@ -357,8 +331,20 @@ class LiveTranscriber:
 
 
 def cli(argv: Optional[List[str]] = None):
-    p = argparse.ArgumentParser(description="Near real-time microphone transcription with faster-whisper")
-    p.add_argument("--model", default="large-v3", help="faster-whisper model size or path (e.g., tiny, base, small, medium, large-v3). Cohere Transcribe 2 is not supported in live mode; use whisper_timestamped CLI/batch instead.")
+    p = argparse.ArgumentParser(
+        description=(
+            "Near real-time microphone transcription "
+            "(faster-whisper, CrisperWhisper, or Cohere Transcribe 2)"
+        )
+    )
+    p.add_argument(
+        "--model",
+        default="large-v3",
+        help=(
+            "Model id: faster-whisper size (tiny…large-v3-turbo), "
+            "crisperwhisper-turbo, cohere-transcribe-2-nano, or a HF id"
+        ),
+    )
     p.add_argument("--device", default="cuda", help="cuda or cpu (auto if omitted)")
     p.add_argument("--compute-type", dest="compute_type", default=None, help="float16, int8, int8_float16, etc. (auto if omitted)")
     p.add_argument("--language", default="en", help="Hint language code (auto-detect if omitted)")
