@@ -16,15 +16,23 @@ if str(_REPO_ROOT) not in sys.path:
 
 from scripts.transcript_outputs import (
     TRANSCRIPTION_PARAMS_KEY,
+    TRANSCRIPT_VERSIONS_DIRNAME,
     _discard_transcript_outputs,
     candidate_output_dirs,
     collect_extant_status_cols,
     collect_extant_transcript_paths,
     csv_derived_output_dir,
+    demote_active_to_archive,
     discover_row_transcript_updates,
+    enrich_transcription_params,
+    find_matching_transcript,
+    list_transcript_versions,
     load_transcription_params,
     merge_transcript_status_columns,
+    params_fingerprint,
     params_sidecar_path,
+    prepare_active_for_new_version,
+    promote_version_to_active,
     write_params_sidecar,
 )
 
@@ -227,6 +235,126 @@ class TestFilelistMergeAndDiscovery(unittest.TestCase):
             updates = discover_row_transcript_updates(row)
             self.assertTrue(updates["transcript_txt"].endswith("clip.txt"))
         ## END with tempfile.TemporaryDirectory....
+
+
+def _sample_params(**overrides):
+    params = {
+        "backend": "cohere",
+        "model_name": "cohere-transcribe-2",
+        "crisper_mode": "verbatim",
+        "crisper_runtime": "auto",
+        "cohere_transcript_mode": "verbatim",
+        "language": "en",
+        "vad": "silero",
+        "remove_empty_words": True,
+        "hotwords": None,
+        "initial_prompt": None,
+    }
+    params.update(overrides)
+    return params
+
+
+def _write_active_set(output_dir: Path, base_name: str, params: dict, text: str) -> None:
+    enriched = enrich_transcription_params(params)
+    (output_dir / f"{base_name}.txt").write_text(text, encoding="utf-8")
+    (output_dir / f"{base_name}.words.json").write_text(
+        json.dumps({"text": text, "segments": [], TRANSCRIPTION_PARAMS_KEY: enriched}),
+        encoding="utf-8",
+    )
+    write_params_sidecar(output_dir, base_name, enriched)
+
+
+class TestParamsFingerprint(unittest.TestCase):
+    def test_stable_and_ignores_device(self):
+        a = _sample_params()
+        b = dict(a)
+        b["device"] = "cuda"
+        self.assertEqual(params_fingerprint(a), params_fingerprint(b))
+
+    def test_different_model_changes_hash(self):
+        a = params_fingerprint(_sample_params(model_name="cohere-transcribe-2"))
+        b = params_fingerprint(_sample_params(model_name="cohere-transcribe-2-nano"))
+        self.assertNotEqual(a, b)
+
+    def test_missing_vs_empty_initial_prompt_same_hash(self):
+        a = params_fingerprint(_sample_params())
+        b = params_fingerprint(_sample_params(initial_prompt=""))
+        self.assertEqual(a, b)
+
+
+class TestTranscriptVersions(unittest.TestCase):
+    def test_demote_active_to_archive_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            params = _sample_params()
+            _write_active_set(output_dir, "session", params, "hello")
+            fp = params_fingerprint(params)
+            dest = demote_active_to_archive(output_dir, "session")
+            self.assertIsNotNone(dest)
+            self.assertEqual(
+                dest,
+                output_dir / TRANSCRIPT_VERSIONS_DIRNAME / "session" / fp,
+            )
+            self.assertTrue((dest / "session.txt").is_file())
+            self.assertFalse((output_dir / "session.txt").exists())
+            versions = list_transcript_versions(output_dir, "session")
+            self.assertEqual(len(versions), 1)
+            self.assertFalse(versions[0].is_active)
+            self.assertEqual(versions[0].params_hash, fp)
+        ## END with tempfile....
+
+    def test_skip_match_finds_active_and_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            params_a = _sample_params(model_name="model-a")
+            params_b = _sample_params(model_name="model-b")
+            _write_active_set(output_dir, "session", params_a, "aaa")
+            prepare_active_for_new_version(output_dir, "session", overwrite_active=False)
+            _write_active_set(output_dir, "session", params_b, "bbb")
+
+            match_a = find_matching_transcript(output_dir, "session", params_a)
+            match_b = find_matching_transcript(output_dir, "session", params_b)
+            self.assertIsNotNone(match_a)
+            self.assertFalse(match_a.is_active)
+            self.assertIsNotNone(match_b)
+            self.assertTrue(match_b.is_active)
+
+            versions = list_transcript_versions(output_dir, "session")
+            self.assertEqual(len(versions), 2)
+        ## END with tempfile....
+
+    def test_promote_swaps_active_and_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            params_a = _sample_params(model_name="model-a")
+            params_b = _sample_params(model_name="model-b")
+            _write_active_set(output_dir, "session", params_a, "aaa")
+            prepare_active_for_new_version(output_dir, "session", overwrite_active=False)
+            _write_active_set(output_dir, "session", params_b, "bbb")
+
+            hash_a = params_fingerprint(params_a)
+            cols = promote_version_to_active(output_dir, "session", hash_a)
+            self.assertTrue(cols["transcript_txt"].endswith("session.txt"))
+            self.assertEqual(
+                (output_dir / "session.txt").read_text(encoding="utf-8"), "aaa"
+            )
+            active = find_matching_transcript(output_dir, "session", params_a)
+            self.assertIsNotNone(active)
+            self.assertTrue(active.is_active)
+            archived_b = find_matching_transcript(output_dir, "session", params_b)
+            self.assertIsNotNone(archived_b)
+            self.assertFalse(archived_b.is_active)
+        ## END with tempfile....
+
+    def test_legacy_flat_still_listed_as_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            (output_dir / "legacy.txt").write_text("old", encoding="utf-8")
+            versions = list_transcript_versions(output_dir, "legacy")
+            self.assertEqual(len(versions), 1)
+            self.assertTrue(versions[0].is_active)
+            self.assertEqual(versions[0].params_hash, "legacy")
+        ## END with tempfile....
 
 
 if __name__ == "__main__":

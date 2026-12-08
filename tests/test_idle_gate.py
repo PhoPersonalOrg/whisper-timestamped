@@ -184,6 +184,15 @@ class TestWatchIdlePrefs(unittest.TestCase):
         self.assertEqual(prefs["watch_run_when"], DEFAULT_RUN_WHEN)
         self.assertEqual(prefs["watch_idle_seconds"], DEFAULT_IDLE_SECONDS)
         self.assertEqual(prefs["watch_low_priority"], DEFAULT_LOW_PRIORITY)
+        from scripts.gui.preferences import (
+            DEFAULT_TRANSCRIBE_BACKEND,
+            DEFAULT_TRANSCRIBE_MODE,
+            DEFAULT_TRANSCRIBE_MODEL,
+        )
+
+        self.assertEqual(prefs["transcribe_backend"], DEFAULT_TRANSCRIBE_BACKEND)
+        self.assertEqual(prefs["transcribe_model"], DEFAULT_TRANSCRIBE_MODEL)
+        self.assertEqual(prefs["transcribe_crisper_mode"], DEFAULT_TRANSCRIBE_MODE)
 
     def test_round_trip_new_keys(self):
         payload = {

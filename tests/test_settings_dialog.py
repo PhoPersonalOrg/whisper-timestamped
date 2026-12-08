@@ -14,6 +14,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.gui.dialogs import TranscribeConfigDialog
+from scripts.gui.preferences import (
+    COHERE_MODEL_PLACEHOLDER,
+    DEFAULT_TRANSCRIBE_BACKEND,
+    DEFAULT_TRANSCRIBE_MODE,
+    DEFAULT_TRANSCRIBE_MODEL,
+)
 from scripts.gui.settings_dialog import SettingsDialog, alt_held
 from whisper_timestamped.recording_formats import list_format_ids
 
@@ -124,4 +130,32 @@ class TestTranscribeConfigDialog(unittest.TestCase):
         self.assertEqual(dlg.backend(), "openai-whisper")
         self.assertEqual(dlg.model_name(), "large-v3")
         self.assertTrue(hasattr(dlg, "_mode_combo"))
+        dlg.close()
+
+    def test_default_backend_is_cohere(self):
+        dlg = TranscribeConfigDialog(default_output_dir="D:/out")
+        self.assertEqual(dlg.backend(), DEFAULT_TRANSCRIBE_BACKEND)
+        self.assertEqual(dlg.model_name(), DEFAULT_TRANSCRIBE_MODEL)
+        self.assertEqual(dlg.crisper_mode(), DEFAULT_TRANSCRIBE_MODE)
+        self.assertEqual(dlg._backend_combo.itemData(0), "cohere")
+        self.assertIn("cohere-transcribe-2-nano", dlg._model_edit.placeholderText())
+        self.assertEqual(dlg._model_edit.placeholderText(), COHERE_MODEL_PLACEHOLDER)
+        dlg.close()
+
+    def test_settings_default_backend_is_cohere(self):
+        format_ids = list_format_ids()
+        dlg = SettingsDialog(
+            [
+                {
+                    "format_id": format_ids[0],
+                    "path": "C:/recordings",
+                    "enabled": True,
+                    "recursive": False,
+                }
+            ]
+        )
+        self.assertEqual(dlg.transcribe_backend(), DEFAULT_TRANSCRIBE_BACKEND)
+        self.assertEqual(dlg.transcribe_model(), DEFAULT_TRANSCRIBE_MODEL)
+        self.assertEqual(dlg._backend_combo.itemData(0), "cohere")
+        self.assertEqual(dlg._model_edit.placeholderText(), COHERE_MODEL_PLACEHOLDER)
         dlg.close()

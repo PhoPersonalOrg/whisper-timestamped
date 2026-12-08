@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from PyQt6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -16,9 +17,23 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QRadioButton,
     QVBoxLayout,
 )
 
+from scripts.gui.preferences import (
+    COHERE_MODEL_PLACEHOLDER,
+    DEFAULT_TRANSCRIBE_BACKEND,
+    DEFAULT_TRANSCRIBE_MODE,
+    DEFAULT_TRANSCRIBE_MODEL,
+)
+from scripts.transcript_outputs import (
+    VERSION_POLICY_FORCE_NEW,
+    VERSION_POLICY_OVERWRITE_ACTIVE,
+    VERSION_POLICY_PROMOTE,
+    VERSION_POLICY_SKIP_IF_EXISTS,
+    VersionInfo,
+)
 from whisper_timestamped.recording_formats import (
     canonical_format_id,
     detect_format,
@@ -186,20 +201,23 @@ class ScanConfigDialog(QDialog):
 # -- Transcribe Config Dialog --------------------------------------------------
 
 class TranscribeConfigDialog(QDialog):
-    """Pre-transcription configuration: backend, model, output dir."""
+    """Pre-transcription configuration: backend, model, output dir, version policy."""
 
     def __init__(
         self,
         default_output_dir: str = "",
         parent=None,
         *,
-        initial_backend: str = "crisperwhisper",
-        initial_model: str = "turbo",
-        initial_crisper_mode: str = "verbatim",
+        initial_backend: str = DEFAULT_TRANSCRIBE_BACKEND,
+        initial_model: str = DEFAULT_TRANSCRIBE_MODEL,
+        initial_crisper_mode: str = DEFAULT_TRANSCRIBE_MODE,
+        existing_versions: Optional[Sequence[VersionInfo]] = None,
+        matching_version: Optional[VersionInfo] = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Transcription Settings")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(520)
+        self._existing_versions: List[VersionInfo] = list(existing_versions or [])
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -207,13 +225,14 @@ class TranscribeConfigDialog(QDialog):
 
         # Backend
         self._backend_combo = QComboBox()
+        self._backend_combo.addItem("Cohere Transcribe 2", "cohere")
         self._backend_combo.addItem("CrisperWhisper", "crisperwhisper")
         self._backend_combo.addItem("OpenAI Whisper", "openai-whisper")
-        self._backend_combo.addItem("Cohere Transcribe 2", "cohere")
         form.addRow("Backend:", self._backend_combo)
 
         # Model
-        self._model_edit = QLineEdit("turbo")
+        self._model_edit = QLineEdit(DEFAULT_TRANSCRIBE_MODEL)
+        self._model_edit.setPlaceholderText(COHERE_MODEL_PLACEHOLDER)
         form.addRow("Model:", self._model_edit)
 
         # CrisperWhisper / Cohere mode — create before connecting backend, because
@@ -236,7 +255,7 @@ class TranscribeConfigDialog(QDialog):
         ## END if idx >= 0....
 
         self._on_backend_changed(self._backend_combo.currentIndex())
-        self._model_edit.setText(initial_model or "turbo")
+        self._model_edit.setText(initial_model or DEFAULT_TRANSCRIBE_MODEL)
 
         # Output directory
         dir_row = QHBoxLayout()
@@ -249,6 +268,59 @@ class TranscribeConfigDialog(QDialog):
         form.addRow("Output Dir:", dir_row)
 
         layout.addLayout(form)
+
+        # Version policy (Alt-click override)
+        self._match_label = QLabel()
+        self._match_label.setWordWrap(True)
+        if matching_version is not None:
+            where = "active" if matching_version.is_active else "archive"
+            self._match_label.setText(
+                f"Matching version already exists ({where}): {matching_version.label()}"
+            )
+        elif self._existing_versions:
+            self._match_label.setText(
+                f"{len(self._existing_versions)} existing version(s) on disk; "
+                "no exact match for the current settings."
+            )
+        else:
+            self._match_label.setText("No existing transcript versions for this recording.")
+        layout.addWidget(self._match_label)
+
+        self._policy_group = QButtonGroup(self)
+        self._radio_skip = QRadioButton("Skip if same params already exist (default)")
+        self._radio_new = QRadioButton("Create new version (archive current active)")
+        self._radio_overwrite = QRadioButton("Overwrite active (do not archive)")
+        self._radio_promote = QRadioButton("Use existing version (promote to active)")
+        self._policy_group.addButton(self._radio_skip)
+        self._policy_group.addButton(self._radio_new)
+        self._policy_group.addButton(self._radio_overwrite)
+        self._policy_group.addButton(self._radio_promote)
+        self._radio_skip.setChecked(True)
+        layout.addWidget(self._radio_skip)
+        layout.addWidget(self._radio_new)
+        layout.addWidget(self._radio_overwrite)
+        layout.addWidget(self._radio_promote)
+
+        promote_row = QHBoxLayout()
+        promote_row.addWidget(QLabel("Version:"))
+        self._version_combo = QComboBox()
+        for ver in self._existing_versions:
+            self._version_combo.addItem(ver.label(), ver.params_hash)
+        ## END for ver in self._existing_versions....
+
+        if matching_version is not None:
+            idx = self._version_combo.findData(matching_version.params_hash)
+            if idx >= 0:
+                self._version_combo.setCurrentIndex(idx)
+        ## END if matching_version....
+
+        self._version_combo.setEnabled(False)
+        promote_row.addWidget(self._version_combo, stretch=1)
+        layout.addLayout(promote_row)
+
+        self._radio_promote.toggled.connect(self._version_combo.setEnabled)
+        if not self._existing_versions:
+            self._radio_promote.setEnabled(False)
 
         # Buttons
         btn_layout = QHBoxLayout()
@@ -275,8 +347,9 @@ class TranscribeConfigDialog(QDialog):
         if is_cohere:
             self._mode_label.setText("Cohere Mode:")
             self._rebuild_mode_combo(["verbatim", "clean"], labels=["Verbatim", "Clean"])
-            default_model = "cohere-transcribe-2-nano"
+            default_model = DEFAULT_TRANSCRIBE_MODEL
             openai_like = ("medium.en", "medium", "turbo", "large-v3")
+            self._model_edit.setPlaceholderText(COHERE_MODEL_PLACEHOLDER)
         elif is_crisper:
             self._mode_label.setText("CrisperWhisper Mode:")
             self._rebuild_mode_combo(
@@ -289,6 +362,7 @@ class TranscribeConfigDialog(QDialog):
                 "cohere-transcribe-2",
                 "cohere-transcribe-2-nano",
             )
+            self._model_edit.setPlaceholderText("turbo, small, medium, large, …")
         else:
             # Keep prior mode selection while hidden (prefs round-trip).
             default_model = "medium.en"
@@ -298,6 +372,7 @@ class TranscribeConfigDialog(QDialog):
                 "cohere-transcribe-2",
                 "cohere-transcribe-2-nano",
             )
+            self._model_edit.setPlaceholderText("medium.en, large-v3, …")
         if self._model_edit.text() in openai_like:
             self._model_edit.setText(default_model)
         ## END if model should switch with backend....
@@ -326,18 +401,35 @@ class TranscribeConfigDialog(QDialog):
 
 
     def backend(self) -> str:
-        return self._backend_combo.currentData() or "crisperwhisper"
+        return self._backend_combo.currentData() or DEFAULT_TRANSCRIBE_BACKEND
 
 
     def model_name(self) -> str:
-        return self._model_edit.text().strip() or "turbo"
+        return self._model_edit.text().strip() or DEFAULT_TRANSCRIBE_MODEL
 
 
     def crisper_mode(self) -> str:
-        return self._mode_combo.currentData() or "verbatim"
+        return self._mode_combo.currentData() or DEFAULT_TRANSCRIBE_MODE
 
 
     def output_dir(self) -> Path:
         text = self._dir_edit.text().strip()
         return Path(text) if text else Path("transcriptions")
+
+
+    def version_policy(self) -> str:
+        if self._radio_new.isChecked():
+            return VERSION_POLICY_FORCE_NEW
+        if self._radio_overwrite.isChecked():
+            return VERSION_POLICY_OVERWRITE_ACTIVE
+        if self._radio_promote.isChecked():
+            return VERSION_POLICY_PROMOTE
+        return VERSION_POLICY_SKIP_IF_EXISTS
+
+
+    def promote_hash(self) -> Optional[str]:
+        if not self._radio_promote.isChecked():
+            return None
+        data = self._version_combo.currentData()
+        return str(data) if data else None
 

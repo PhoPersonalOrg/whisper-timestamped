@@ -37,6 +37,12 @@ from scripts.gui.idle import (
     normalize_idle_seconds,
     normalize_run_when,
 )
+from scripts.gui.preferences import (
+    COHERE_MODEL_PLACEHOLDER,
+    DEFAULT_TRANSCRIBE_BACKEND,
+    DEFAULT_TRANSCRIBE_MODE,
+    DEFAULT_TRANSCRIBE_MODEL,
+)
 from whisper_timestamped.recording_formats import (
     canonical_format_id,
     detect_format,
@@ -70,9 +76,9 @@ class SettingsDialog(QDialog):
         start_with_windows: bool = False,
         show_autostart: bool = True,
         scan_timezone: str = "America/Los_Angeles",
-        transcribe_backend: str = "crisperwhisper",
-        transcribe_model: str = "turbo",
-        transcribe_crisper_mode: str = "verbatim",
+        transcribe_backend: str = DEFAULT_TRANSCRIBE_BACKEND,
+        transcribe_model: str = DEFAULT_TRANSCRIBE_MODEL,
+        transcribe_crisper_mode: str = DEFAULT_TRANSCRIBE_MODE,
         transcribe_output_dir: str = "",
         run_when: str = DEFAULT_RUN_WHEN,
         idle_seconds: int = DEFAULT_IDLE_SECONDS,
@@ -167,12 +173,13 @@ class SettingsDialog(QDialog):
         form.setSpacing(10)
 
         self._backend_combo = QComboBox()
+        self._backend_combo.addItem("Cohere Transcribe 2", "cohere")
         self._backend_combo.addItem("CrisperWhisper", "crisperwhisper")
         self._backend_combo.addItem("OpenAI Whisper", "openai-whisper")
-        self._backend_combo.addItem("Cohere Transcribe 2", "cohere")
         form.addRow("Backend:", self._backend_combo)
 
-        self._model_edit = QLineEdit(transcribe_model or "turbo")
+        self._model_edit = QLineEdit(transcribe_model or DEFAULT_TRANSCRIBE_MODEL)
+        self._model_edit.setPlaceholderText(COHERE_MODEL_PLACEHOLDER)
         form.addRow("Model:", self._model_edit)
 
         self._mode_combo = QComboBox()
@@ -330,8 +337,9 @@ class SettingsDialog(QDialog):
         if is_cohere:
             self._mode_label.setText("Cohere Mode:")
             self._rebuild_mode_combo(["verbatim", "clean"], labels=["Verbatim", "Clean"])
-            default_model = "cohere-transcribe-2-nano"
+            default_model = DEFAULT_TRANSCRIBE_MODEL
             swap_from = ("medium.en", "medium", "turbo", "large-v3")
+            self._model_edit.setPlaceholderText(COHERE_MODEL_PLACEHOLDER)
         elif is_crisper:
             self._mode_label.setText("CrisperWhisper Mode:")
             self._rebuild_mode_combo(
@@ -344,6 +352,7 @@ class SettingsDialog(QDialog):
                 "cohere-transcribe-2",
                 "cohere-transcribe-2-nano",
             )
+            self._model_edit.setPlaceholderText("turbo, small, medium, large, …")
         else:
             # Keep prior mode selection while hidden (prefs round-trip).
             default_model = "medium.en"
@@ -353,6 +362,7 @@ class SettingsDialog(QDialog):
                 "cohere-transcribe-2",
                 "cohere-transcribe-2-nano",
             )
+            self._model_edit.setPlaceholderText("medium.en, large-v3, …")
         if self._model_edit.text() in swap_from:
             self._model_edit.setText(default_model)
         ## END if model should switch with backend....
@@ -475,13 +485,13 @@ class SettingsDialog(QDialog):
         return tz if tz else "America/Los_Angeles"
 
     def transcribe_backend(self) -> str:
-        return self._backend_combo.currentData() or "crisperwhisper"
+        return self._backend_combo.currentData() or DEFAULT_TRANSCRIBE_BACKEND
 
     def transcribe_model(self) -> str:
-        return self._model_edit.text().strip() or "turbo"
+        return self._model_edit.text().strip() or DEFAULT_TRANSCRIBE_MODEL
 
     def transcribe_crisper_mode(self) -> str:
-        return self._mode_combo.currentData() or "verbatim"
+        return self._mode_combo.currentData() or DEFAULT_TRANSCRIBE_MODE
 
     def transcribe_output_dir(self) -> str:
         return self._dir_edit.text().strip()

@@ -17,6 +17,12 @@ import pandas as pd
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from scripts.gui.idle import apply_current_thread_low_priority
+from scripts.gui.preferences import (
+    DEFAULT_TRANSCRIBE_BACKEND,
+    DEFAULT_TRANSCRIBE_MODE,
+    DEFAULT_TRANSCRIBE_MODEL,
+)
+from scripts.transcript_outputs import VERSION_POLICY_SKIP_IF_EXISTS
 from scripts.transcribe_queue import ARM_DF_INDEX_COL, coerce_row_index
 
 
@@ -58,11 +64,13 @@ class TranscribeWorker(QThread):
         self,
         rows_df: pd.DataFrame,
         output_dir: Path,
-        backend: str = "crisperwhisper",
-        model_name: str = "turbo",
-        crisper_mode: str = "verbatim",
+        backend: str = DEFAULT_TRANSCRIBE_BACKEND,
+        model_name: str = DEFAULT_TRANSCRIBE_MODEL,
+        crisper_mode: str = DEFAULT_TRANSCRIBE_MODE,
         crisper_runtime: str = "auto",
         low_priority: bool = False,
+        version_policy: str = VERSION_POLICY_SKIP_IF_EXISTS,
+        promote_hash: Optional[str] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -74,6 +82,8 @@ class TranscribeWorker(QThread):
         self.crisper_mode = crisper_mode
         self.crisper_runtime = crisper_runtime
         self.low_priority = bool(low_priority)
+        self.version_policy = version_policy or VERSION_POLICY_SKIP_IF_EXISTS
+        self.promote_hash = promote_hash
         self._cancel_requested = False
         self._pause_requested = False
         self._interrupt = None  # set in run() after lazy import
@@ -250,6 +260,8 @@ class TranscribeWorker(QThread):
                     on_file_skip=self._on_file_skip,
                     on_file_error=self._on_file_error,
                     on_progress=self._on_progress,
+                    version_policy=self.version_policy,
+                    promote_hash=self.promote_hash,
                 )
             finally:
                 sys.stdout = old_stdout

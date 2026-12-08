@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -14,6 +18,30 @@ import pandas as pd
 
 PARAMS_SUFFIX = ".params.json"
 TRANSCRIPTION_PARAMS_KEY = "transcription_params"
+TRANSCRIPT_VERSIONS_DIRNAME = "_transcriptVERSIONS"
+LEGACY_PARAMS_HASH = "legacy"
+
+# Stable keys used for param identity / fingerprinting (order irrelevant; sorted in hash).
+# ``device`` is intentionally omitted — it is environmental and would break GUI/auto
+# skip matching across CPU/CUDA hosts for the same user-facing settings.
+_CANONICAL_PARAM_KEYS: Tuple[str, ...] = (
+    "backend",
+    "model_name",
+    "crisper_mode",
+    "crisper_runtime",
+    "cohere_transcript_mode",
+    "language",
+    "vad",
+    "remove_empty_words",
+    "hotwords",
+    "initial_prompt",
+)
+
+# Version write/skip policies (GUI Alt-click / process_recordings).
+VERSION_POLICY_SKIP_IF_EXISTS = "skip_if_exists"
+VERSION_POLICY_FORCE_NEW = "force_new"
+VERSION_POLICY_OVERWRITE_ACTIVE = "overwrite_active"
+VERSION_POLICY_PROMOTE = "promote"
 
 PARAM_FILELIST_COLUMNS: Tuple[str, ...] = (
     "transcript_params",
@@ -188,6 +216,356 @@ def load_transcription_params(output_dir: Path, base_name: str) -> Optional[Dict
     return load_params_sidecar(output_dir, base_name) or load_params_from_words_json(
         output_dir, base_name
     )
+
+
+def canonical_transcription_params(params: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Stable subset of run params used for identity / fingerprinting.
+
+    Always emits every canonical key (with defaults) so missing vs empty
+    fields do not produce different hashes.
+    """
+    src = dict(params or {})
+    out: Dict[str, Any] = {}
+    for key in _CANONICAL_PARAM_KEYS:
+        value = src.get(key, None)
+        if key == "hotwords":
+            if value is None:
+                out[key] = []
+            elif isinstance(value, (list, tuple)):
+                out[key] = [str(v) for v in value]
+            else:
+                out[key] = [str(value)]
+        elif key == "remove_empty_words":
+            out[key] = True if value is None else bool(value)
+        elif key in ("language", "vad"):
+            defaults = {"language": "en", "vad": "silero"}
+            out[key] = defaults[key] if value is None or value == "" else value
+        elif key == "crisper_runtime":
+            out[key] = "auto" if value is None or value == "" else value
+        elif value is None:
+            out[key] = ""
+        else:
+            out[key] = value
+        ## END if key....
+    ## END for key in _CANONICAL_PARAM_KEYS....
+
+    return out
+
+
+def params_fingerprint(params: Optional[Mapping[str, Any]]) -> str:
+    """SHA-256 of canonical params JSON, truncated to 8 hex chars."""
+    canonical = canonical_transcription_params(params)
+    if not canonical:
+        return LEGACY_PARAMS_HASH
+    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+
+
+def enrich_transcription_params(params: Mapping[str, Any]) -> Dict[str, Any]:
+    """Copy params and add ``params_hash`` + ``created_at`` for writing."""
+    enriched = dict(params)
+    enriched["params_hash"] = params_fingerprint(enriched)
+    enriched.setdefault(
+        "created_at",
+        datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+    )
+    return enriched
+
+
+def params_match(
+    left: Optional[Mapping[str, Any]],
+    right: Optional[Mapping[str, Any]],
+) -> bool:
+    """True when canonical fingerprints match (both empty → False)."""
+    if not left or not right:
+        return False
+    return params_fingerprint(left) == params_fingerprint(right)
+
+
+@dataclass
+class VersionInfo:
+    """One transcript version (active top-level or archived under hash)."""
+
+    base_name: str
+    params_hash: str
+    output_dir: Path
+    params: Dict[str, Any] = field(default_factory=dict)
+    paths: Dict[str, str] = field(default_factory=dict)
+    is_active: bool = False
+    mtime: float = 0.0
+
+    def label(self) -> str:
+        p = self.params or {}
+        backend = str(p.get("backend") or "?")
+        model = str(p.get("model_name") or "?")
+        mode = str(
+            p.get("crisper_mode")
+            or p.get("cohere_transcript_mode")
+            or ""
+        )
+        stamp = ""
+        if self.mtime:
+            try:
+                stamp = datetime.fromtimestamp(self.mtime).strftime("%Y-%m-%d %H:%M")
+            except (OSError, OverflowError, ValueError):
+                stamp = ""
+        parts = [self.params_hash, backend, model]
+        if mode:
+            parts.append(mode)
+        if stamp:
+            parts.append(stamp)
+        if self.is_active:
+            parts.append("active")
+        return " · ".join(parts)
+
+
+def versions_root(output_dir: Path) -> Path:
+    return Path(output_dir) / TRANSCRIPT_VERSIONS_DIRNAME
+
+
+def archive_base_dir(output_dir: Path, base_name: str) -> Path:
+    return versions_root(output_dir) / base_name
+
+
+def archive_version_dir(output_dir: Path, base_name: str, params_hash: str) -> Path:
+    return archive_base_dir(output_dir, base_name) / params_hash
+
+
+def list_transcript_artifact_paths(output_dir: Path, base_name: str) -> List[Path]:
+    """Existing transcript + params files for *base_name* under *output_dir*."""
+    output_file_path = Path(output_dir).joinpath(base_name)
+    found: List[Path] = []
+    seen: set[str] = set()
+    for _, suffix in _TRANSCRIPT_OUTPUT_SPECS:
+        a_file = output_file_path.with_suffix(suffix)
+        key = a_file.as_posix()
+        if key in seen:
+            continue
+        seen.add(key)
+        if a_file.is_file():
+            found.append(a_file)
+        ## END if a_file.is_file()....
+    ## END for _, suffix....
+
+    sidecar = params_sidecar_path(Path(output_dir), base_name)
+    if sidecar.is_file() and sidecar.as_posix() not in seen:
+        found.append(sidecar)
+    return found
+
+
+def _version_mtime(paths: Mapping[str, str], output_dir: Path, base_name: str) -> float:
+    best = 0.0
+    for path_str in paths.values():
+        if not path_str:
+            continue
+        try:
+            best = max(best, Path(path_str).stat().st_mtime)
+        except OSError:
+            pass
+    if best:
+        return best
+    for path in list_transcript_artifact_paths(output_dir, base_name):
+        try:
+            best = max(best, path.stat().st_mtime)
+        except OSError:
+            pass
+    return best
+
+
+def _version_info_for_dir(
+    output_dir: Path,
+    base_name: str,
+    *,
+    is_active: bool,
+    folder_hash: Optional[str] = None,
+) -> Optional[VersionInfo]:
+    paths = collect_extant_transcript_paths(output_dir, base_name)
+    if not any(paths.values()):
+        return None
+    params = load_transcription_params(output_dir, base_name) or {}
+    stored_hash = str(params.get("params_hash") or "").strip()
+    if stored_hash:
+        params_hash = stored_hash
+    elif params:
+        params_hash = params_fingerprint(params)
+    elif folder_hash:
+        params_hash = folder_hash
+    else:
+        params_hash = LEGACY_PARAMS_HASH
+    return VersionInfo(
+        base_name=base_name,
+        params_hash=params_hash,
+        output_dir=Path(output_dir),
+        params=dict(params),
+        paths=paths,
+        is_active=is_active,
+        mtime=_version_mtime(paths, output_dir, base_name),
+    )
+
+
+def list_transcript_versions(output_dir: Path, base_name: str) -> List[VersionInfo]:
+    """Active top-level version plus archives under ``_transcriptVERSIONS/{base}/``."""
+    versions: List[VersionInfo] = []
+    active = _version_info_for_dir(output_dir, base_name, is_active=True)
+    if active is not None:
+        versions.append(active)
+
+    arch_root = archive_base_dir(output_dir, base_name)
+    if arch_root.is_dir():
+        for child in sorted(arch_root.iterdir()):
+            if not child.is_dir():
+                continue
+            archived = _version_info_for_dir(
+                child, base_name, is_active=False, folder_hash=child.name
+            )
+            if archived is not None:
+                versions.append(archived)
+            ## END if archived....
+        ## END for child....
+    ## END if arch_root.is_dir()....
+
+    return versions
+
+
+def find_version_for_params(
+    output_dir: Path,
+    base_name: str,
+    params: Mapping[str, Any],
+) -> Optional[VersionInfo]:
+    """Return active or archived version matching *params*, preferring active."""
+    want = params_fingerprint(params)
+    versions = list_transcript_versions(output_dir, base_name)
+    for ver in versions:
+        if ver.is_active and ver.params_hash == want:
+            return ver
+    for ver in versions:
+        if ver.params_hash == want:
+            return ver
+    return None
+
+
+def find_matching_transcript(
+    output_dir: Path,
+    base_name: str,
+    params: Mapping[str, Any],
+) -> Optional[VersionInfo]:
+    """Alias for :func:`find_version_for_params`."""
+    return find_version_for_params(output_dir, base_name, params)
+
+
+def demote_active_to_archive(
+    output_dir: Path,
+    base_name: str,
+    *,
+    replace_existing: bool = False,
+) -> Optional[Path]:
+    """Move the active top-level set into ``_transcriptVERSIONS/{base}/{hash}/``.
+
+    Returns the archive directory, or ``None`` if there was nothing to demote.
+    """
+    artifacts = list_transcript_artifact_paths(output_dir, base_name)
+    if not artifacts:
+        return None
+
+    params = load_transcription_params(output_dir, base_name) or {}
+    params_hash = str(params.get("params_hash") or "").strip() or (
+        params_fingerprint(params) if params else LEGACY_PARAMS_HASH
+    )
+    dest_dir = archive_version_dir(output_dir, base_name, params_hash)
+    if dest_dir.exists():
+        if not replace_existing:
+            # Keep existing archive; discard active files so top-level is free.
+            _discard_transcript_outputs(output_dir, base_name)
+            return dest_dir
+        shutil.rmtree(dest_dir)
+    ## END if dest_dir.exists()....
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for src in artifacts:
+        dest = dest_dir / src.name
+        try:
+            shutil.move(str(src), str(dest))
+        except OSError as e:
+            print(f"  ~ Could not archive {src.name}: {e}")
+        ## END try move....
+    ## END for src in artifacts....
+
+    return dest_dir
+
+
+def promote_version_to_active(
+    output_dir: Path,
+    base_name: str,
+    params_hash: str,
+) -> Dict[str, str]:
+    """Swap: demote current active, then move archive *params_hash* to top-level.
+
+    Returns filelist status columns for the new active set.
+    """
+    output_dir = Path(output_dir)
+    src_dir = archive_version_dir(output_dir, base_name, params_hash)
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"Archive version not found: {src_dir}")
+
+    # Demote current active under its own hash (do not clobber the version we promote).
+    active_params = load_transcription_params(output_dir, base_name) or {}
+    active_hash = str(active_params.get("params_hash") or "").strip() or (
+        params_fingerprint(active_params) if active_params else LEGACY_PARAMS_HASH
+    )
+    if list_transcript_artifact_paths(output_dir, base_name):
+        if active_hash == params_hash:
+            # Active already this hash — nothing to do.
+            return collect_extant_status_cols(output_dir, base_name)
+        demote_active_to_archive(output_dir, base_name, replace_existing=False)
+    ## END if active artifacts....
+
+    for src in list_transcript_artifact_paths(src_dir, base_name):
+        dest = output_dir / src.name
+        try:
+            shutil.move(str(src), str(dest))
+        except OSError as e:
+            print(f"  ~ Could not promote {src.name}: {e}")
+        ## END try move....
+    ## END for src....
+
+    try:
+        if src_dir.is_dir() and not any(src_dir.iterdir()):
+            src_dir.rmdir()
+    except OSError:
+        pass
+
+    return collect_extant_status_cols(output_dir, base_name)
+
+
+def prepare_active_for_new_version(
+    output_dir: Path,
+    base_name: str,
+    *,
+    overwrite_active: bool = False,
+) -> None:
+    """Clear top-level outputs before writing a new active version.
+
+    When *overwrite_active* is False, demote the current active set into archives.
+    When True, delete the active set without archiving.
+    """
+    if overwrite_active:
+        _discard_transcript_outputs(output_dir, base_name)
+        return
+    demote_active_to_archive(output_dir, base_name, replace_existing=False)
+
+
+def row_paths_for_version(version: VersionInfo) -> Dict[str, str]:
+    """Map a VersionInfo to transcript_* (+ empty param cols filled separately)."""
+    cols = {col: "" for col in TRANSCRIPT_PATH_COLUMNS}
+    cols.update(version.paths)
+    sidecar = params_sidecar_path(version.output_dir, version.base_name)
+    cols.update(
+        params_to_filelist_cols(
+            version.params or None,
+            sidecar if sidecar.is_file() else None,
+        )
+    )
+    return cols
 
 
 def params_to_filelist_cols(

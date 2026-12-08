@@ -114,6 +114,35 @@ def format_created_ago(value: Any, now: Optional[datetime] = None) -> str:
     return f"{years} years ago"
 
 
+def order_df_indices_newest_first(
+    df: pd.DataFrame,
+    indices: Iterable[int],
+) -> List[int]:
+    """Order DataFrame indices by ``extracted_creation_time`` (newest first).
+
+    Missing / unparseable timestamps sort after dated rows. Equal timestamps
+    break ties by higher DataFrame index first (typically the later-scanned /
+    newer row).
+    """
+    ordered = [int(i) for i in indices]
+    if len(ordered) <= 1:
+        return ordered
+
+    def sort_key(df_index: int):
+        # reverse=True → larger keys first; use 1 for dated, 0 for missing
+        # so dated rows precede blanks, then newer timestamps win.
+        if df_index not in df.index:
+            return (0, datetime.min, int(df_index))
+        dt = parse_created_datetime(df.loc[df_index].get("extracted_creation_time", ""))
+        if dt is None:
+            return (0, datetime.min, int(df_index))
+        return (1, dt, int(df_index))
+
+    ## END def sort_key....
+
+    return sorted(ordered, key=sort_key, reverse=True)
+
+
 # -- Column configuration -----------------------------------------------------
 
 # Columns shown in the table (in order). The model stores the full DataFrame

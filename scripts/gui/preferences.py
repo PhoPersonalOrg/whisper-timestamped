@@ -26,6 +26,15 @@ from whisper_timestamped.recording_formats.completeness import (
     normalize_watch_folders,
 )
 
+# Offline transcription GUI defaults (fresh prefs / empty fallbacks).
+DEFAULT_TRANSCRIBE_BACKEND = "cohere"
+DEFAULT_TRANSCRIBE_MODEL = "cohere-transcribe-2"
+DEFAULT_TRANSCRIBE_MODE = "verbatim"
+COHERE_MODEL_PLACEHOLDER = (
+    "cohere-transcribe-2 or cohere-transcribe-2-nano "
+    "(or CohereLabs/cohere-transcribe-2.0[-nano])"
+)
+
 
 def _settings() -> QSettings:
     return QSettings()
@@ -160,11 +169,16 @@ def load_prefs() -> Dict[str, Any]:
         "browse_config_dir": str(s.value("browse/config_dir", "") or ""),
         "transcribe_output_dir": str(s.value("transcribe/output_dir", "") or ""),
         "transcribe_backend": str(
-            s.value("transcribe/backend", "crisperwhisper") or "crisperwhisper"
+            s.value("transcribe/backend", DEFAULT_TRANSCRIBE_BACKEND)
+            or DEFAULT_TRANSCRIBE_BACKEND
         ),
-        "transcribe_model": str(s.value("transcribe/model", "turbo") or "turbo"),
+        "transcribe_model": str(
+            s.value("transcribe/model", DEFAULT_TRANSCRIBE_MODEL)
+            or DEFAULT_TRANSCRIBE_MODEL
+        ),
         "transcribe_crisper_mode": str(
-            s.value("transcribe/crisper_mode", "verbatim") or "verbatim"
+            s.value("transcribe/crisper_mode", DEFAULT_TRANSCRIBE_MODE)
+            or DEFAULT_TRANSCRIBE_MODE
         ),
         "watch_enabled": watch_enabled,
         "watch_folders": _load_watch_folders(s),
@@ -193,15 +207,24 @@ def save_prefs(prefs: Dict[str, Any]) -> None:
     )
     s.setValue(
         "transcribe/backend",
-        str(prefs.get("transcribe_backend", "crisperwhisper") or "crisperwhisper"),
+        str(
+            prefs.get("transcribe_backend", DEFAULT_TRANSCRIBE_BACKEND)
+            or DEFAULT_TRANSCRIBE_BACKEND
+        ),
     )
     s.setValue(
         "transcribe/model",
-        str(prefs.get("transcribe_model", "turbo") or "turbo"),
+        str(
+            prefs.get("transcribe_model", DEFAULT_TRANSCRIBE_MODEL)
+            or DEFAULT_TRANSCRIBE_MODEL
+        ),
     )
     s.setValue(
         "transcribe/crisper_mode",
-        str(prefs.get("transcribe_crisper_mode", "verbatim") or "verbatim"),
+        str(
+            prefs.get("transcribe_crisper_mode", DEFAULT_TRANSCRIBE_MODE)
+            or DEFAULT_TRANSCRIBE_MODE
+        ),
     )
     s.setValue("watch/enabled", bool(prefs.get("watch_enabled", True)))
     s.setValue(

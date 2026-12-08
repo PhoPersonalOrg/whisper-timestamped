@@ -25,6 +25,7 @@ from scripts.gui.table_model import (
     compute_status,
     format_created_ago,
     format_created_display,
+    order_df_indices_newest_first,
 )
 
 
@@ -249,6 +250,52 @@ class TestAgoColumn(unittest.TestCase):
         self.assertTrue("ago" in top_label or top_label.startswith("Last"), top_label)
         self.assertEqual(proxy.data(proxy.index(3, ago_col)) or "", "")
         self.assertEqual(proxy.data(proxy.index(4, ago_col)) or "", "")
+
+
+class TestOrderDfIndicesNewestFirst(unittest.TestCase):
+    def test_newest_creation_time_first(self):
+        df = pd.DataFrame(
+            {
+                "name": ["old", "mid", "new"],
+                "extracted_creation_time": [
+                    "2026-12-01 10:00:00",
+                    "2026-12-04 12:00:00",
+                    "2026-12-07 18:00:00",
+                ],
+            },
+            index=[8313, 8314, 8316],
+        )
+        ordered = order_df_indices_newest_first(df, [8313, 8314, 8316])
+        self.assertEqual(ordered, [8316, 8314, 8313])
+
+    def test_missing_timestamps_sort_after_dated(self):
+        df = pd.DataFrame(
+            {
+                "name": ["dated", "blank", "newer"],
+                "extracted_creation_time": [
+                    "2026-12-01 10:00:00",
+                    "",
+                    "2026-12-07 18:00:00",
+                ],
+            },
+            index=[10, 11, 12],
+        )
+        ordered = order_df_indices_newest_first(df, [10, 11, 12])
+        self.assertEqual(ordered, [12, 10, 11])
+
+    def test_tie_breaks_by_higher_index(self):
+        df = pd.DataFrame(
+            {
+                "name": ["a", "b"],
+                "extracted_creation_time": [
+                    "2026-12-04 12:00:00",
+                    "2026-12-04 12:00:00",
+                ],
+            },
+            index=[100, 200],
+        )
+        ordered = order_df_indices_newest_first(df, [100, 200])
+        self.assertEqual(ordered, [200, 100])
 
 
 if __name__ == "__main__":

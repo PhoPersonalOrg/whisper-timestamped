@@ -9,7 +9,9 @@ native 10 ms word timestamps (``return_alignment_logits=True`` +
 
 from __future__ import annotations
 
+import os
 import string
+import sys
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -121,6 +123,33 @@ def _resolve_dtype(dtype: Optional[Any], device: str) -> Any:
     return torch.float32
 
 
+def _hub_kernels_need_disable() -> bool:
+    """True when HF hub kernels would fail (no Triton on native Windows).
+
+    Recent transformers defaults ``use_kernels=True``, which pulls Liger RMSNorm
+    via the ``kernels`` package and imports ``triton``. Official Triton wheels
+    are not published for native Windows, so loading crashes with
+    ``No module named 'triton'``. See huggingface/transformers#51653.
+    """
+    if sys.platform == "win32":
+        return True
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        return True
+    return False
+
+
+def _from_pretrained_kwargs(base: dict[str, Any]) -> dict[str, Any]:
+    """Augment ``from_pretrained`` kwargs for Windows / missing-triton safety."""
+    kwargs = dict(base)
+    if _hub_kernels_need_disable():
+        # Prefer the explicit API; also set the env fallback for older builds.
+        os.environ.setdefault("USE_HUB_KERNELS", "0")
+        kwargs["use_kernels"] = False
+    return kwargs
+
+
 def load_cohere_model(
     name: str,
     device: Optional[Union[str, Any]] = None,
@@ -148,34 +177,41 @@ def load_cohere_model(
 
     cache_kwargs: dict[str, Any] = {}
     if download_root:
-        import os
-
         cache_kwargs["cache_dir"] = os.path.join(
             download_root, "huggingface", "hub"
         )
 
     processor = AutoProcessor.from_pretrained(model_id, **cache_kwargs)
 
-    load_kwargs: dict[str, Any] = {
-        "torch_dtype": torch_dtype,
-        **cache_kwargs,
-    }
+    load_kwargs = _from_pretrained_kwargs(
+        {
+            "torch_dtype": torch_dtype,
+            **cache_kwargs,
+        }
+    )
+
+    def _load(**extra: Any):
+        try:
+            return AutoModelForSpeechSeq2Seq.from_pretrained(
+                model_id, **load_kwargs, **extra
+            )
+        except TypeError:
+            # Older transformers without use_kernels= — env var still helps.
+            fallback = {k: v for k, v in load_kwargs.items() if k != "use_kernels"}
+            return AutoModelForSpeechSeq2Seq.from_pretrained(
+                model_id, **fallback, **extra
+            )
+
     # device_map="auto" needs accelerate and is awkward for explicit CPU.
     if device_str == "cpu":
-        model = AutoModelForSpeechSeq2Seq.from_pretrained(
-            model_id, device_map=None, **load_kwargs
-        )
+        model = _load(device_map=None)
         model = model.to("cpu")
     elif device is not None and str(device) not in ("cuda", "auto", None):
         # Explicit device string such as "cuda:0"
-        model = AutoModelForSpeechSeq2Seq.from_pretrained(
-            model_id, device_map=None, **load_kwargs
-        )
+        model = _load(device_map=None)
         model = model.to(device_str)
     else:
-        model = AutoModelForSpeechSeq2Seq.from_pretrained(
-            model_id, device_map="auto", **load_kwargs
-        )
+        model = _load(device_map="auto")
 
     return CohereTranscribeAsTimestamped(
         model=model,

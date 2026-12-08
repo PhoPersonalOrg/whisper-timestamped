@@ -4,8 +4,11 @@ import unittest
 from unittest import mock
 
 from whisper_timestamped.cohere_backend import (
+    _from_pretrained_kwargs,
+    _hub_kernels_need_disable,
     apply_vad_time_offset,
     is_cohere_model_name,
+    load_cohere_model,
     map_cohere_words_to_result,
     resolve_cohere_model_id,
     transcribe_cohere,
@@ -174,6 +177,38 @@ class TestTranscribeCohereMocked(unittest.TestCase):
         )
         self.assertEqual(out["segments"][0]["words"][0]["start"], 0.1)
         self.assertEqual(out["segments"][0]["words"][1]["end"], 0.7)
+
+
+class TestHubKernelsWindowsGuard(unittest.TestCase):
+    def test_from_pretrained_kwargs_disables_kernels_without_triton(self):
+        with mock.patch(
+            "whisper_timestamped.cohere_backend._hub_kernels_need_disable",
+            return_value=True,
+        ):
+            kwargs = _from_pretrained_kwargs({"torch_dtype": "float16"})
+        self.assertFalse(kwargs["use_kernels"])
+        self.assertEqual(kwargs["torch_dtype"], "float16")
+
+    def test_load_cohere_passes_use_kernels_false(self):
+        fake_processor = mock.Mock()
+        fake_model = mock.Mock()
+        fake_model.to = mock.Mock(return_value=fake_model)
+
+        with mock.patch(
+            "whisper_timestamped.cohere_backend._hub_kernels_need_disable",
+            return_value=True,
+        ), mock.patch(
+            "transformers.AutoProcessor.from_pretrained",
+            return_value=fake_processor,
+        ), mock.patch(
+            "transformers.AutoModelForSpeechSeq2Seq.from_pretrained",
+            return_value=fake_model,
+        ) as from_pretrained:
+            load_cohere_model("cohere-transcribe-2-nano", device="cpu")
+
+        self.assertTrue(from_pretrained.called)
+        call_kwargs = from_pretrained.call_args.kwargs
+        self.assertEqual(call_kwargs.get("use_kernels"), False)
 
 
 if __name__ == "__main__":

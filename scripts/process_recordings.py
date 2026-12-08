@@ -19,13 +19,22 @@ from whisper_timestamped.recording_formats import get_format, list_format_ids
 from whisper_timestamped.transcribe import remove_non_speech
 from scripts.transcript_outputs import (
     TRANSCRIPTION_PARAMS_KEY,
+    VERSION_POLICY_FORCE_NEW,
+    VERSION_POLICY_OVERWRITE_ACTIVE,
+    VERSION_POLICY_PROMOTE,
+    VERSION_POLICY_SKIP_IF_EXISTS,
     _discard_transcript_outputs,
     collect_extant_status_cols,
+    enrich_transcription_params,
     ensure_transcript_status_columns,
-    find_extant_output_files,
+    find_matching_transcript,
     flatten_write_results_to_transcript_cols,
+    list_transcript_artifact_paths,
     params_sidecar_path,
     params_to_filelist_cols,
+    prepare_active_for_new_version,
+    promote_version_to_active,
+    row_paths_for_version,
     write_params_sidecar,
 )
 from scripts.transcribe_queue import (
@@ -347,6 +356,8 @@ def process_recordings(
     hotwords: Optional[List[str]] = None,
     initial_prompt: Optional[str] = None,
     result_corrector: Optional[Callable] = None,
+    version_policy: str = VERSION_POLICY_SKIP_IF_EXISTS,
+    promote_hash: Optional[str] = None,
 ):
     has_filelist = filelist_csv is not None
     has_dir = recordings_dir is not None
@@ -475,7 +486,7 @@ def process_recordings(
         if backend == "crisperwhisper":
             model_name = "turbo"
         elif backend in ("cohere", "cohere-transcribe"):
-            model_name = "cohere-transcribe-2-nano"
+            model_name = "cohere-transcribe-2"
         else:
             model_name = "medium.en"
     model_path_root = host_path(model_path_root).resolve()
@@ -509,7 +520,7 @@ def process_recordings(
     get_vad_segments(torch.zeros(16000, dtype=torch.float32), method="silero")  # 1s at 16kHz (Whisper SAMPLE_RATE)
     print("Done.")
 
-    run_params = {
+    run_params = enrich_transcription_params({
         "backend": backend,
         "model_name": model_name,
         "crisper_mode": crisper_mode,
@@ -521,7 +532,17 @@ def process_recordings(
         "device": device,
         "hotwords": hotwords,
         "initial_prompt": initial_prompt,
-    }
+    })
+    policy = (version_policy or VERSION_POLICY_SKIP_IF_EXISTS).strip().lower()
+    if policy not in (
+        VERSION_POLICY_SKIP_IF_EXISTS,
+        VERSION_POLICY_FORCE_NEW,
+        VERSION_POLICY_OVERWRITE_ACTIVE,
+        VERSION_POLICY_PROMOTE,
+    ):
+        policy = VERSION_POLICY_SKIP_IF_EXISTS
+    ## END if policy invalid....
+
 
     output_files: dict = {}
     first_file_timed = True
@@ -592,15 +613,19 @@ def process_recordings(
                 except (ValueError, OSError) as e:
                     print(f"  ~ Skipping EDF alias for {audio_path.name}: {e}")
 
-                found_output_files: List[Path] = find_extant_output_files(
-                    output_dir=output_dir, base_name=base_name
-                )
-                if found_output_files:
-                    print(
-                        f"  ✗ Skipping {audio_path.name} as its outputs already exist: "
-                        f"{found_output_files}"
+                # Promote an archived version to active (no re-inference).
+                if policy == VERSION_POLICY_PROMOTE:
+                    target_hash = (promote_hash or "").strip() or str(
+                        run_params.get("params_hash") or ""
                     )
-                    transcript_cols = collect_extant_status_cols(output_dir, base_name)
+                    if not target_hash:
+                        raise ValueError("promote policy requires promote_hash or run params")
+                    print(
+                        f"  ↕ Promoting archive {target_hash!r} to active for {audio_path.name}"
+                    )
+                    transcript_cols = promote_version_to_active(
+                        output_dir, base_name, target_hash
+                    )
                     if persist_idx is not None:
                         _persist_filelist_row(persist_idx, transcript_cols)
                     ## END if persist_idx is not None....
@@ -609,7 +634,51 @@ def process_recordings(
                     _mark_handled(callback_idx)
                     _invoke_job_cb(on_file_done, callback_idx, transcript_cols)
                     continue
-                ## END if found_output_files....
+                ## END if policy == promote....
+
+                matching = find_matching_transcript(output_dir, base_name, run_params)
+                if matching is not None and policy == VERSION_POLICY_SKIP_IF_EXISTS:
+                    where = "active" if matching.is_active else f"archive/{matching.params_hash}"
+                    print(
+                        f"  ✗ Skipping {audio_path.name}: same params already exist "
+                        f"({where}, hash={matching.params_hash})"
+                    )
+                    if matching.is_active:
+                        transcript_cols = collect_extant_status_cols(output_dir, base_name)
+                    else:
+                        # Leave active as-is; refresh filelist from current active if present.
+                        if list_transcript_artifact_paths(output_dir, base_name):
+                            transcript_cols = collect_extant_status_cols(
+                                output_dir, base_name
+                            )
+                        else:
+                            transcript_cols = row_paths_for_version(matching)
+                        ## END if active artifacts....
+                    ## END if matching.is_active....
+
+                    if persist_idx is not None:
+                        _persist_filelist_row(persist_idx, transcript_cols)
+                    ## END if persist_idx is not None....
+
+                    interrupt.current_base_name = None
+                    _mark_handled(callback_idx)
+                    _invoke_job_cb(on_file_done, callback_idx, transcript_cols)
+                    continue
+                ## END if matching skip....
+
+                # Prepare top-level for a new write (archive or discard previous active).
+                if list_transcript_artifact_paths(output_dir, base_name):
+                    overwrite = policy == VERSION_POLICY_OVERWRITE_ACTIVE
+                    print(
+                        f"  ↔ Preparing active outputs for {base_name!r} "
+                        f"({'overwrite' if overwrite else 'archive previous'})…"
+                    )
+                    prepare_active_for_new_version(
+                        output_dir,
+                        base_name,
+                        overwrite_active=overwrite,
+                    )
+                ## END if active artifacts....
 
                 _invoke_job_cb(on_file_start, callback_idx, base_name, job_i, n_jobs)
 

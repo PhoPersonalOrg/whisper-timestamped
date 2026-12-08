@@ -70,7 +70,13 @@ from scripts.gui.idle import (
     leftover_queued_for_requeue,
     should_start_auto,
 )
-from scripts.gui.preferences import load_prefs, save_prefs
+from scripts.gui.preferences import (
+    DEFAULT_TRANSCRIBE_BACKEND,
+    DEFAULT_TRANSCRIBE_MODE,
+    DEFAULT_TRANSCRIBE_MODEL,
+    load_prefs,
+    save_prefs,
+)
 from scripts.gui.scan_worker import ScanWorker
 from scripts.gui.status_delegate import NameProgressDelegate
 from scripts.gui.table_model import (
@@ -79,6 +85,7 @@ from scripts.gui.table_model import (
     RecordingFilterProxy,
     RecordingTableModel,
     merge_source_csvs,
+    order_df_indices_newest_first,
 )
 from whisper_timestamped.app_config import (
     CONFIG_FILE_FILTER,
@@ -102,13 +109,19 @@ from scripts.gui.transcript_format import (
     render_html,
     render_plain,
 )
-from scripts.gui.transcript_viewer import TranscriptViewerDialog
+from scripts.gui.transcript_viewer import (
+    CompareTranscriptsDialog,
+    TranscriptViewerDialog,
+)
 from scripts.gui.transcribe_worker import TranscribeWorker
 from scripts.gui.tray import TrayController
 from scripts.transcript_outputs import (
+    VERSION_POLICY_SKIP_IF_EXISTS,
+    base_name_from_row,
+    collect_extant_status_cols,
     csv_derived_output_dir,
-    find_extant_output_files,
-    has_transcript_path_values,
+    find_matching_transcript,
+    list_transcript_versions,
     transcript_status_columns,
 )
 from whisper_timestamped.recording_formats.completeness import (
@@ -688,11 +701,13 @@ class MainWindow(QMainWindow):
                 self._prefs.get("scan_timezone") or "America/Los_Angeles"
             ),
             transcribe_backend=str(
-                self._prefs.get("transcribe_backend") or "crisperwhisper"
+                self._prefs.get("transcribe_backend") or DEFAULT_TRANSCRIBE_BACKEND
             ),
-            transcribe_model=str(self._prefs.get("transcribe_model") or "turbo"),
+            transcribe_model=str(
+                self._prefs.get("transcribe_model") or DEFAULT_TRANSCRIBE_MODEL
+            ),
             transcribe_crisper_mode=str(
-                self._prefs.get("transcribe_crisper_mode") or "verbatim"
+                self._prefs.get("transcribe_crisper_mode") or DEFAULT_TRANSCRIBE_MODE
             ),
             transcribe_output_dir=str(
                 self._prefs.get("transcribe_output_dir") or ""
@@ -838,6 +853,29 @@ class MainWindow(QMainWindow):
         self._enqueue_waveform_path(path)
         self._enqueue_auto_transcribe(df_index)
 
+    def _current_run_params_preview(self) -> dict:
+        """Params used for same-version detection (matches process_recordings identity)."""
+        backend = str(self._prefs.get("transcribe_backend") or DEFAULT_TRANSCRIBE_BACKEND)
+        model_name = str(self._prefs.get("transcribe_model") or DEFAULT_TRANSCRIBE_MODEL)
+        mode = str(self._prefs.get("transcribe_crisper_mode") or DEFAULT_TRANSCRIBE_MODE)
+        cohere_mode = mode if mode in ("verbatim", "clean") else "verbatim"
+        return {
+            "backend": backend,
+            "model_name": model_name,
+            "crisper_mode": mode,
+            "crisper_runtime": "auto",
+            "cohere_transcript_mode": cohere_mode,
+            "language": "en",
+            "vad": "silero",
+            "remove_empty_words": True,
+            # device is part of identity but unknown until load; omit so hash matches
+            # stored runs that used whatever device was available — prefer matching
+            # on the stable knobs users change in the GUI.
+            "hotwords": None,
+            "initial_prompt": None,
+        }
+
+
     def _enqueue_auto_transcribe(self, df_index: int) -> None:
         if not self._prefs.get("watch_enabled", True):
             return
@@ -845,8 +883,6 @@ class MainWindow(QMainWindow):
         if df_index not in df.index:
             return
         row = df.loc[df_index]
-        if has_transcript_path_values(row):
-            return
         status = str(row.get("status") or "")
         if status == "duplicate":
             return
@@ -860,14 +896,14 @@ class MainWindow(QMainWindow):
             return
         full_path = Path(str(row.get("full_path") or ""))
         output_dir = output_dir_for_format(fmt, self._watch_root_for(format_id, full_path))
-        name_raw = row.get("name")
-        if name_raw is not None and pd.notna(name_raw) and str(name_raw).strip():
-            base_name = Path(str(name_raw).strip()).stem
-        else:
-            base_name = full_path.stem
-        ## END if name_raw....
+        base_name = base_name_from_row(row)
+        if not base_name:
+            return
 
-        if find_extant_output_files(output_dir, base_name):
+        # Skip auto-queue when the current prefs already have a matching version.
+        if find_matching_transcript(
+            output_dir, base_name, self._current_run_params_preview()
+        ):
             return
         if df_index in self._auto_queue_seen:
             return
@@ -1789,6 +1825,9 @@ class MainWindow(QMainWindow):
         self._stop_transcript_discovery()
 
         df = self._model.get_dataframe()
+        # Queue newest recordings first (selection/pending lists are often
+        # ascending by source index, which is oldest-first).
+        source_rows = order_df_indices_newest_first(df, source_rows)
         selected_df = df.loc[source_rows].copy()
 
         # Determine output dir from the first row's source CSV
@@ -1799,17 +1838,37 @@ class MainWindow(QMainWindow):
             saved_out = self._prefs.get("transcribe_output_dir", "") or ""
             default_out = Path(saved_out) if saved_out else Path("transcriptions")
 
+        version_policy = VERSION_POLICY_SKIP_IF_EXISTS
+        promote_hash = None
+
         if prompt:
+            preview_out = Path(output_dir) if output_dir is not None else default_out
+            first_base = base_name_from_row(selected_df.iloc[0])
+            existing = (
+                list_transcript_versions(preview_out, first_base) if first_base else []
+            )
+            matching = (
+                find_matching_transcript(
+                    preview_out, first_base, self._current_run_params_preview()
+                )
+                if first_base
+                else None
+            )
             dlg = TranscribeConfigDialog(
-                str(output_dir or default_out),
+                str(preview_out),
                 parent=self,
                 initial_backend=str(
-                    self._prefs.get("transcribe_backend") or "crisperwhisper"
+                    self._prefs.get("transcribe_backend") or DEFAULT_TRANSCRIBE_BACKEND
                 ),
-                initial_model=str(self._prefs.get("transcribe_model") or "turbo"),
+                initial_model=str(
+                    self._prefs.get("transcribe_model") or DEFAULT_TRANSCRIBE_MODEL
+                ),
                 initial_crisper_mode=str(
-                    self._prefs.get("transcribe_crisper_mode") or "verbatim"
+                    self._prefs.get("transcribe_crisper_mode")
+                    or DEFAULT_TRANSCRIBE_MODE
                 ),
+                existing_versions=existing,
+                matching_version=matching,
             )
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 self._start_transcript_discovery()
@@ -1818,6 +1877,8 @@ class MainWindow(QMainWindow):
             backend = dlg.backend()
             model_name = dlg.model_name()
             crisper_mode = dlg.crisper_mode()
+            version_policy = dlg.version_policy()
+            promote_hash = dlg.promote_hash()
             self._prefs["transcribe_output_dir"] = str(output_dir)
             self._prefs["transcribe_backend"] = backend
             self._prefs["transcribe_model"] = model_name
@@ -1825,9 +1886,15 @@ class MainWindow(QMainWindow):
             self._save_prefs()
         else:
             output_dir = Path(output_dir) if output_dir is not None else default_out
-            backend = str(self._prefs.get("transcribe_backend") or "crisperwhisper")
-            model_name = str(self._prefs.get("transcribe_model") or "turbo")
-            crisper_mode = str(self._prefs.get("transcribe_crisper_mode") or "verbatim")
+            backend = str(
+                self._prefs.get("transcribe_backend") or DEFAULT_TRANSCRIBE_BACKEND
+            )
+            model_name = str(
+                self._prefs.get("transcribe_model") or DEFAULT_TRANSCRIBE_MODEL
+            )
+            crisper_mode = str(
+                self._prefs.get("transcribe_crisper_mode") or DEFAULT_TRANSCRIBE_MODE
+            )
         ## END if prompt....
 
         self._transcribe_origin = origin
@@ -1840,6 +1907,7 @@ class MainWindow(QMainWindow):
         self._log_text.clear()
         self._log_text.appendPlainText(
             f"Starting {origin} transcription of {len(selected_df)} file(s)…\n"
+            f"Version policy: {version_policy}\n"
         )
 
         self._transcribe_worker = TranscribeWorker(
@@ -1849,6 +1917,8 @@ class MainWindow(QMainWindow):
             model_name=model_name,
             crisper_mode=crisper_mode,
             low_priority=low_priority,
+            version_policy=version_policy,
+            promote_hash=promote_hash,
             parent=self,
         )
         self._transcribe_worker.output_line.connect(self._on_transcribe_output)
@@ -2161,6 +2231,17 @@ class MainWindow(QMainWindow):
         view_action.setEnabled(has_any_transcript(row_data))
         view_action.triggered.connect(lambda: self._view_transcript(row_data))
 
+        out_dir = self._output_dir_for_row(row_data)
+        base = base_name_from_row(row_data)
+        versions = list_transcript_versions(out_dir, base) if base else []
+        compare_action = menu.addAction("⇄ Compare versions…")
+        compare_action.setEnabled(len(versions) >= 2)
+        compare_action.triggered.connect(
+            lambda _checked=False, row=row_data, vers=versions: self._compare_transcript_versions(
+                row, vers
+            )
+        )
+
         menu.addSeparator()
 
         df_index = self._model.df_index_for_row(source_index.row())
@@ -2197,6 +2278,11 @@ class MainWindow(QMainWindow):
         # Open folder in Explorer
         reveal_action = menu.addAction("📁 Open in Explorer")
         reveal_action.triggered.connect(lambda: self._reveal_in_explorer(row_data))
+
+        copy_path_action = menu.addAction("📋 Copy path")
+        copy_path_action.triggered.connect(
+            lambda _checked=False, row=row_data: self._copy_path(row)
+        )
 
         menu.addSeparator()
 
@@ -2399,7 +2485,60 @@ class MainWindow(QMainWindow):
 
 
     def _view_transcript(self, row_data: pd.Series) -> None:
-        dlg = TranscriptViewerDialog(row_data, parent=self)
+        out_dir = self._output_dir_for_row(row_data)
+        base = base_name_from_row(row_data)
+        versions = list_transcript_versions(out_dir, base) if base else []
+        dlg = TranscriptViewerDialog(
+            row_data,
+            parent=self,
+            output_dir=out_dir,
+            versions=versions,
+        )
+        df_index = None
+        try:
+            if hasattr(row_data, "name") and row_data.name is not None:
+                df_index = int(row_data.name)
+        except (TypeError, ValueError):
+            df_index = None
+        ## END try df_index....
+
+        def _on_promoted(_hash: str) -> None:
+            status_cols = collect_extant_status_cols(out_dir, base) if base else {}
+            if df_index is not None and status_cols:
+                self._model.update_row(df_index, status_cols)
+                self._save_all_loaded_csvs()
+                df = self._model.get_dataframe()
+                if df_index in df.index:
+                    self._update_transcript_preview(df.loc[df_index])
+                ## END if df_index in df.index....
+            ## END if df_index....
+
+            self._status_label.setText("Promoted transcript version to active")
+
+        ## END def _on_promoted....
+
+        dlg.version_promoted.connect(_on_promoted)
+        dlg.exec()
+
+
+    def _compare_transcript_versions(
+        self,
+        row_data: pd.Series,
+        versions: Optional[list] = None,
+    ) -> None:
+        out_dir = self._output_dir_for_row(row_data)
+        base = base_name_from_row(row_data)
+        vers = list(versions) if versions is not None else (
+            list_transcript_versions(out_dir, base) if base else []
+        )
+        if len(vers) < 2:
+            QMessageBox.information(
+                self,
+                "Compare versions",
+                "Need at least two transcript versions to compare.",
+            )
+            return
+        dlg = CompareTranscriptsDialog(row_data, vers, parent=self)
         dlg.exec()
 
 
@@ -2421,6 +2560,21 @@ class MainWindow(QMainWindow):
             subprocess.Popen(["explorer", "/select,", str(path)])
         elif path.parent.is_dir():
             subprocess.Popen(["explorer", str(path.parent)])
+
+
+    def _copy_path(self, row_data: pd.Series) -> None:
+        """Copy this recording's full_path to the clipboard."""
+        full_path = row_data.get("full_path", "")
+        if pd.isna(full_path) or not str(full_path).strip():
+            self._status_label.setText("No path to copy")
+            return
+
+        text = str(full_path).strip()
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return
+        clipboard.setText(text)
+        self._status_label.setText(f"Copied path: {Path(text).name}")
 
 
     def _on_move_duplicates(self) -> None:
