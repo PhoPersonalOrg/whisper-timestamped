@@ -34,6 +34,31 @@ def _import_live_transcription():
     return LiveTranscriber, LiveConfig
 
 
+# faster-whisper sizes for live mic, plus Cohere aliases (batch/offline only —
+# selecting Cohere for live start is rejected with a clear message).
+LIVE_MODEL_CHOICES = [
+    "tiny",
+    "base",
+    "small",
+    "medium",
+    "large-v3",
+    "large-v3-turbo",
+    "distil-large-v3",
+    "cohere-transcribe-2-nano",
+    "cohere-transcribe-2",
+]
+
+
+def _is_live_unsupported_model(name: str) -> bool:
+    """True when ``name`` cannot be loaded by the live faster-whisper path."""
+    try:
+        from whisper_timestamped.cohere_backend import is_cohere_model_name
+
+        return is_cohere_model_name(name)
+    except Exception:
+        return "cohere-transcribe" in (name or "").lower()
+
+
 class LiveWhisperTranscriptionAppMixin:
     """ 
 
@@ -398,6 +423,19 @@ class LiveWhisperTranscriptionAppMixin:
         if not self.transcription_config:
             self.setup_transcription_config()
 
+        model_name = getattr(self.transcription_config, "model", "") or ""
+        if _is_live_unsupported_model(model_name):
+            msg = (
+                f"Model {model_name!r} is Cohere Transcribe 2, which is batch/offline only. "
+                "For live mic, choose a Whisper size (e.g. large-v3). "
+                "Use whisper_timestamped CLI / process_recordings_with_domain for Cohere."
+            )
+            if silent:
+                print(f"start_live_transcription(): {msg}")
+            else:
+                messagebox.showerror("Unsupported for live", msg)
+            return
+
         session_name = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.transcription_config.session_name = session_name
 
@@ -475,24 +513,43 @@ class LiveWhisperTranscriptionAppMixin:
 
         settings_window = tk.Toplevel(self.root)
         settings_window.title("Transcription Settings")
-        settings_window.geometry("400x500")
+        settings_window.geometry("420x560")
         settings_window.transient(self.root)
         settings_window.grab_set()
 
         # Center the window
         settings_window.update_idletasks()
-        x = (settings_window.winfo_screenwidth() // 2) - (400 // 2)
-        y = (settings_window.winfo_screenheight() // 2) - (500 // 2)
+        x = (settings_window.winfo_screenwidth() // 2) - (420 // 2)
+        y = (settings_window.winfo_screenheight() // 2) - (560 // 2)
         settings_window.geometry(f"+{x}+{y}")
 
         main_frame = ttk.Frame(settings_window, padding="10")
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        # Model selection
-        ttk.Label(main_frame, text="Whisper Model:").pack(anchor=tk.W, pady=(0, 5))
-        model_var = tk.StringVar(value=self.transcription_config.model)
-        model_combo = ttk.Combobox(main_frame, textvariable=model_var, values=["tiny", "base", "small", "medium", "large-v3"], state="readonly")
-        model_combo.pack(fill=tk.X, pady=(0, 10))
+        # Model selection (Whisper for live; Cohere listed but batch-only)
+        ttk.Label(main_frame, text="Model:").pack(anchor=tk.W, pady=(0, 5))
+        current_model = self.transcription_config.model or "large-v3"
+        model_values = list(LIVE_MODEL_CHOICES)
+        if current_model not in model_values:
+            model_values = [current_model] + model_values
+        model_var = tk.StringVar(value=current_model)
+        # Editable so custom faster-whisper / HF ids can be typed
+        model_combo = ttk.Combobox(
+            main_frame,
+            textvariable=model_var,
+            values=model_values,
+            state="normal",
+        )
+        model_combo.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(
+            main_frame,
+            text=(
+                "Live mic uses faster-whisper (tiny…large-v3-turbo). "
+                "Cohere Transcribe 2 / Nano are for batch/offline only."
+            ),
+            font=("TkDefaultFont", 8),
+            wraplength=390,
+        ).pack(anchor=tk.W, pady=(0, 10))
 
         # Language selection
         ttk.Label(main_frame, text="Language (leave empty for auto-detect):").pack(anchor=tk.W, pady=(0, 5))
@@ -532,7 +589,20 @@ class LiveWhisperTranscriptionAppMixin:
         button_frame.pack(fill=tk.X, pady=(20, 0))
 
         def save_settings():
-            self.transcription_config.model = model_var.get()
+            chosen = (model_var.get() or "").strip()
+            if _is_live_unsupported_model(chosen):
+                proceed = messagebox.askokcancel(
+                    "Cohere is batch-only",
+                    f"{chosen!r} cannot run on the live mic (faster-whisper).\n\n"
+                    "Save anyway? Live Start will refuse this model until you "
+                    "pick a Whisper size (e.g. large-v3).\n\n"
+                    "For Cohere, use batch: process_recordings_with_domain "
+                    "or the whisper_timestamped ARM GUI.",
+                    parent=settings_window,
+                )
+                if not proceed:
+                    return
+            self.transcription_config.model = chosen or "large-v3"
             self.transcription_config.language = language_var.get() or None
             self.transcription_config.device = device_var.get() if device_var.get() != "auto" else None
             self.transcription_config.vad_filter = vad_var.get()
