@@ -52,6 +52,7 @@ dependencies = [
     "soundfile>=0.12.1",
     "wheel>=0.45.1",
     "pytest>=9.1.1",
+    "mlx-audio>=0.6.10",
 ]
 
 [project.optional-dependencies]

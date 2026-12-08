@@ -32,6 +32,10 @@ DEFAULT_TRANSCRIBE_BACKEND = "cohere"
 DEFAULT_TRANSCRIBE_MODEL = "cohere-transcribe-2"
 DEFAULT_TRANSCRIBE_MODE = "verbatim"
 DEFAULT_EXIT_WHEN_FINISHED = False
+COHERE_MODEL_CHOICES = (
+    "cohere-transcribe-2",
+    "cohere-transcribe-2-nano",
+)
 COHERE_MODEL_PLACEHOLDER = (
     "cohere-transcribe-2 or cohere-transcribe-2-nano "
     "(or CohereLabs/cohere-transcribe-2.0[-nano])"

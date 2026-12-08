@@ -15,7 +15,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from scripts.gui.dialogs import TranscribeConfigDialog
 from scripts.gui.preferences import (
-    COHERE_MODEL_PLACEHOLDER,
+    COHERE_MODEL_CHOICES,
     DEFAULT_TRANSCRIBE_BACKEND,
     DEFAULT_TRANSCRIBE_MODE,
     DEFAULT_TRANSCRIBE_MODEL,
@@ -156,6 +156,7 @@ class TestTranscribeConfigDialog(unittest.TestCase):
         )
         self.assertEqual(dlg.backend(), "openai-whisper")
         self.assertEqual(dlg.model_name(), "large-v3")
+        self.assertEqual(dlg._model_stack.currentIndex(), 1)
         self.assertTrue(hasattr(dlg, "_mode_combo"))
         dlg.close()
 
@@ -165,8 +166,36 @@ class TestTranscribeConfigDialog(unittest.TestCase):
         self.assertEqual(dlg.model_name(), DEFAULT_TRANSCRIBE_MODEL)
         self.assertEqual(dlg.crisper_mode(), DEFAULT_TRANSCRIBE_MODE)
         self.assertEqual(dlg._backend_combo.itemData(0), "cohere")
-        self.assertIn("cohere-transcribe-2-nano", dlg._model_edit.placeholderText())
-        self.assertEqual(dlg._model_edit.placeholderText(), COHERE_MODEL_PLACEHOLDER)
+        self.assertEqual(dlg._model_stack.currentIndex(), 0)
+        combo_models = [
+            dlg._model_combo.itemData(i) for i in range(dlg._model_combo.count())
+        ]
+        self.assertEqual(tuple(combo_models), COHERE_MODEL_CHOICES)
+        self.assertEqual(dlg._model_combo.currentData(), DEFAULT_TRANSCRIBE_MODEL)
+        dlg.close()
+
+    def test_cohere_model_combo_selects_nano(self):
+        dlg = TranscribeConfigDialog(
+            default_output_dir="D:/out",
+            initial_backend="cohere",
+            initial_model="cohere-transcribe-2-nano",
+        )
+        self.assertEqual(dlg.model_name(), "cohere-transcribe-2-nano")
+        self.assertEqual(dlg._model_stack.currentIndex(), 0)
+        self.assertEqual(dlg._model_combo.currentData(), "cohere-transcribe-2-nano")
+        dlg.close()
+
+    def test_backend_switch_shows_line_edit_for_openai(self):
+        dlg = TranscribeConfigDialog(
+            default_output_dir="D:/out",
+            initial_backend="cohere",
+            initial_model="cohere-transcribe-2-nano",
+        )
+        openai_idx = dlg._backend_combo.findData("openai-whisper")
+        self.assertGreaterEqual(openai_idx, 0)
+        dlg._backend_combo.setCurrentIndex(openai_idx)
+        self.assertEqual(dlg._model_stack.currentIndex(), 1)
+        self.assertEqual(dlg.model_name(), "medium.en")
         dlg.close()
 
     def test_settings_default_backend_is_cohere(self):
@@ -184,5 +213,10 @@ class TestTranscribeConfigDialog(unittest.TestCase):
         self.assertEqual(dlg.transcribe_backend(), DEFAULT_TRANSCRIBE_BACKEND)
         self.assertEqual(dlg.transcribe_model(), DEFAULT_TRANSCRIBE_MODEL)
         self.assertEqual(dlg._backend_combo.itemData(0), "cohere")
-        self.assertEqual(dlg._model_edit.placeholderText(), COHERE_MODEL_PLACEHOLDER)
+        self.assertEqual(dlg._model_stack.currentIndex(), 0)
+        combo_models = [
+            dlg._model_combo.itemData(i) for i in range(dlg._model_combo.count())
+        ]
+        self.assertEqual(tuple(combo_models), COHERE_MODEL_CHOICES)
+        self.assertEqual(dlg._model_combo.currentData(), DEFAULT_TRANSCRIBE_MODEL)
         dlg.close()

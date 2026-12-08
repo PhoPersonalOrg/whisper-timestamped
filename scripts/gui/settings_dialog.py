@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QRadioButton,
+    QStackedWidget,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -38,7 +39,7 @@ from scripts.gui.idle import (
     normalize_run_when,
 )
 from scripts.gui.preferences import (
-    COHERE_MODEL_PLACEHOLDER,
+    COHERE_MODEL_CHOICES,
     DEFAULT_EXIT_WHEN_FINISHED,
     DEFAULT_TRANSCRIBE_BACKEND,
     DEFAULT_TRANSCRIBE_MODE,
@@ -187,9 +188,25 @@ class SettingsDialog(QDialog):
         self._backend_combo.addItem("OpenAI Whisper", "openai-whisper")
         form.addRow("Backend:", self._backend_combo)
 
-        self._model_edit = QLineEdit(transcribe_model or DEFAULT_TRANSCRIBE_MODEL)
-        self._model_edit.setPlaceholderText(COHERE_MODEL_PLACEHOLDER)
-        form.addRow("Model:", self._model_edit)
+        initial_model = transcribe_model or DEFAULT_TRANSCRIBE_MODEL
+        self._model_stack = QStackedWidget()
+        self._model_combo = QComboBox()
+        for model_id in COHERE_MODEL_CHOICES:
+            self._model_combo.addItem(model_id, model_id)
+        ## END for model_id in COHERE_MODEL_CHOICES....
+        self._model_combo.setEditable(False)
+        self._model_edit = QLineEdit(initial_model)
+        self._model_stack.addWidget(self._model_combo)  # page 0: Cohere
+        self._model_stack.addWidget(self._model_edit)  # page 1: other backends
+        form.addRow("Model:", self._model_stack)
+        self._set_cohere_model_selection(initial_model)
+        # Match stack page to the initial backend before the first change handler
+        # so getters/swaps read the right widget (not the Cohere combo default).
+        if (transcribe_backend or "").strip() in ("cohere", "cohere-transcribe"):
+            self._model_stack.setCurrentIndex(0)
+        else:
+            self._model_stack.setCurrentIndex(1)
+        ## END if initial backend is cohere....
 
         self._mode_combo = QComboBox()
         self._mode_combo.addItem("Verbatim", "verbatim")
@@ -347,6 +364,23 @@ class SettingsDialog(QDialog):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
 
+    def _set_cohere_model_selection(self, model: str) -> None:
+        idx = self._model_combo.findData(model)
+        if idx < 0:
+            idx = self._model_combo.findData(DEFAULT_TRANSCRIBE_MODEL)
+        if idx < 0:
+            idx = 0
+        self._model_combo.setCurrentIndex(idx)
+
+    def _current_model_text(self) -> str:
+        if self._model_stack.currentIndex() == 0:
+            return (
+                self._model_combo.currentData()
+                or self._model_combo.currentText()
+                or ""
+            ).strip()
+        return self._model_edit.text().strip()
+
     def _on_backend_changed(self, index: int) -> None:
         backend = self._backend_combo.currentData()
         is_crisper = backend == "crisperwhisper"
@@ -354,12 +388,19 @@ class SettingsDialog(QDialog):
         show_mode = is_crisper or is_cohere
         self._mode_combo.setVisible(show_mode)
         self._mode_label.setVisible(show_mode)
+        current_model = self._current_model_text()
         if is_cohere:
             self._mode_label.setText("Cohere Mode:")
             self._rebuild_mode_combo(["verbatim", "clean"], labels=["Verbatim", "Clean"])
             default_model = DEFAULT_TRANSCRIBE_MODEL
             swap_from = ("medium.en", "medium", "turbo", "large-v3")
-            self._model_edit.setPlaceholderText(COHERE_MODEL_PLACEHOLDER)
+            if current_model in swap_from or not current_model:
+                current_model = default_model
+            self._set_cohere_model_selection(current_model)
+            self._model_edit.setText(
+                self._model_combo.currentData() or DEFAULT_TRANSCRIBE_MODEL
+            )
+            self._model_stack.setCurrentIndex(0)
         elif is_crisper:
             self._mode_label.setText("CrisperWhisper Mode:")
             self._rebuild_mode_combo(
@@ -373,6 +414,10 @@ class SettingsDialog(QDialog):
                 "cohere-transcribe-2-nano",
             )
             self._model_edit.setPlaceholderText("turbo, small, medium, large, …")
+            if current_model in swap_from or not current_model:
+                current_model = default_model
+            self._model_edit.setText(current_model)
+            self._model_stack.setCurrentIndex(1)
         else:
             # Keep prior mode selection while hidden (prefs round-trip).
             default_model = "medium.en"
@@ -383,9 +428,11 @@ class SettingsDialog(QDialog):
                 "cohere-transcribe-2-nano",
             )
             self._model_edit.setPlaceholderText("medium.en, large-v3, …")
-        if self._model_edit.text() in swap_from:
-            self._model_edit.setText(default_model)
-        ## END if model should switch with backend....
+            if current_model in swap_from or not current_model:
+                current_model = default_model
+            self._model_edit.setText(current_model)
+            self._model_stack.setCurrentIndex(1)
+        ## END if backend branch....
 
     def _rebuild_mode_combo(self, values: list, labels: list) -> None:
         current = self._mode_combo.currentData()
@@ -521,7 +568,7 @@ class SettingsDialog(QDialog):
         return self._backend_combo.currentData() or DEFAULT_TRANSCRIBE_BACKEND
 
     def transcribe_model(self) -> str:
-        return self._model_edit.text().strip() or DEFAULT_TRANSCRIBE_MODEL
+        return self._current_model_text() or DEFAULT_TRANSCRIBE_MODEL
 
     def transcribe_crisper_mode(self) -> str:
         return self._mode_combo.currentData() or DEFAULT_TRANSCRIBE_MODE
