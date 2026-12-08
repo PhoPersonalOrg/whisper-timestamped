@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
+from whisper_timestamped.path_keys import normalize_path_key
 from whisper_timestamped.recording_formats.base import (
     DUP_DIR_NAME,
     FILELIST_COLUMNS,
@@ -355,11 +356,17 @@ def upsert_filelist_csv_row(
     ## END for col in columns....
 
     full_path = str(row.get("full_path") or "")
+    path_key = normalize_path_key(full_path) if full_path else ""
     updated = False
-    if full_path and "full_path" in df.columns and not df.empty:
-        mask = df["full_path"].astype(str) == full_path
+    if path_key and "full_path" in df.columns and not df.empty:
+        existing_keys = df["full_path"].map(
+            lambda v: normalize_path_key(v) if pd.notna(v) and str(v).strip() else ""
+        )
+        mask = existing_keys.eq(path_key)
         if bool(mask.any()):
-            idx = df.index[mask][0]
+            # Collapse any prior duplicates for this path into the first match.
+            match_indices = list(df.index[mask])
+            idx = match_indices[0]
             for key, value in row.items():
                 if key not in df.columns:
                     df[key] = ""
@@ -367,6 +374,10 @@ def upsert_filelist_csv_row(
                     df[key] = df[key].astype("object")
                 df.at[idx, key] = value
             ## END for key, value in row.items()....
+
+            if len(match_indices) > 1:
+                df = df.drop(index=match_indices[1:])
+            ## END if extra duplicate rows....
 
             updated = True
         ## END if mask.any()....

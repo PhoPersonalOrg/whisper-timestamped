@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from whisper_timestamped.path_keys import normalize_path_key
 from whisper_timestamped.recording_formats.registry import (
     FORMATS,
     canonical_format_id,
@@ -191,7 +192,66 @@ def sources_from_legacy_loaded_csvs(
         )
     ## END for format_id, path in loaded....
 
-    return result
+    return collapse_duplicate_csv_sources(result)
+
+
+def collapse_duplicate_csv_sources(
+    sources: Dict[str, SourceSpec],
+) -> Dict[str, SourceSpec]:
+    """
+    Merge sources that share the same resolved ``csv_path``.
+
+    Prefers the entry with a non-empty ``audio_dir`` (and timezone). Sources
+    without a ``csv_path`` are kept as-is.
+    """
+    if not sources:
+        return {}
+    ## END if empty....
+
+    by_csv: Dict[str, List[SourceSpec]] = {}
+    kept: Dict[str, SourceSpec] = {}
+    for spec in sources.values():
+        csv_text = (spec.csv_path or "").strip()
+        if not csv_text:
+            kept[spec.id] = spec
+            continue
+        ## END if no csv....
+
+        key = normalize_path_key(csv_text) or csv_text.replace("\\", "/").lower()
+        by_csv.setdefault(key, []).append(spec)
+    ## END for spec in sources.values()....
+
+    for group in by_csv.values():
+        if len(group) == 1:
+            kept[group[0].id] = group[0]
+            continue
+        ## END if single....
+
+        def _rank(s: SourceSpec) -> tuple:
+            return (
+                1 if (s.audio_dir or "").strip() else 0,
+                1 if (s.timezone or "").strip() else 0,
+                s.id,
+            )
+
+        best = max(group, key=_rank)
+        for other in group:
+            if other is best:
+                continue
+            if not (best.audio_dir or "").strip() and (other.audio_dir or "").strip():
+                best.audio_dir = other.audio_dir
+            if not (best.timezone or "").strip() and (other.timezone or "").strip():
+                best.timezone = other.timezone
+            if not (best.format_id or "").strip() and (other.format_id or "").strip():
+                best.format_id = other.format_id
+            ## END if merge fields from other....
+
+        ## END for other in group....
+
+        kept[best.id] = best
+    ## END for group in by_csv.values()....
+
+    return kept
 
 
 def sources_from_prefs_list(
@@ -214,7 +274,7 @@ def sources_from_prefs_list(
         result[spec.id] = spec
     ## END for item in raw_list....
 
-    return result
+    return collapse_duplicate_csv_sources(result)
 
 
 def sources_to_prefs_list(sources: Dict[str, SourceSpec]) -> List[Dict[str, Any]]:

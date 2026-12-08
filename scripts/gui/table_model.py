@@ -27,6 +27,7 @@ from scripts.transcript_outputs import (
     ensure_transcript_status_columns,
     has_transcript_path_values,
 )
+from whisper_timestamped.path_keys import normalize_path_key
 
 
 def parse_created_datetime(value: Any) -> Optional[datetime]:
@@ -263,9 +264,41 @@ JOB_PHASE_ROLE = Qt.ItemDataRole.UserRole + 2
 
 # -- CSV loading helpers -------------------------------------------------------
 
+def dedupe_filelist_rows(
+    df: pd.DataFrame,
+    *,
+    key: str = "full_path",
+) -> pd.DataFrame:
+    """Keep the last row per normalized ``full_path`` (or *key*)."""
+    if df.empty or key not in df.columns:
+        return df
+    ## END if empty or missing key....
+
+    keys = df[key].map(
+        lambda v: normalize_path_key(v) if pd.notna(v) and str(v).strip() else ""
+    )
+    # Preserve rows with empty keys; only collapse non-empty duplicates.
+    empty_mask = keys.eq("")
+    if bool(empty_mask.all()):
+        return df.reset_index(drop=True)
+    ## END if all empty....
+
+    nonempty = df.loc[~empty_mask].copy()
+    nonempty["_dedupe_key"] = keys.loc[~empty_mask]
+    nonempty = nonempty.drop_duplicates(subset=["_dedupe_key"], keep="last")
+    nonempty = nonempty.drop(columns=["_dedupe_key"])
+    empty = df.loc[empty_mask]
+    if empty.empty:
+        return nonempty.reset_index(drop=True)
+    ## END if no empty-key rows....
+
+    return pd.concat([nonempty, empty], ignore_index=True)
+
+
 def load_format_csv(csv_path: Path, format_id: str) -> pd.DataFrame:
     """Load a single format's filelist CSV, adding metadata columns."""
     df = pd.read_csv(csv_path)
+    df = dedupe_filelist_rows(df)
     df["format_id"] = format_id
     df["source_csv"] = str(csv_path)
     return df
@@ -501,8 +534,12 @@ class RecordingTableModel(QAbstractTableModel):
     def upsert_row(self, row: Dict[str, Any]) -> int:
         """Insert or update a row keyed by ``full_path``. Returns the DataFrame index."""
         full_path = str(row.get("full_path") or "")
-        if full_path and "full_path" in self._df.columns and not self._df.empty:
-            mask = self._df["full_path"].astype(str) == full_path
+        path_key = normalize_path_key(full_path) if full_path else ""
+        if path_key and "full_path" in self._df.columns and not self._df.empty:
+            existing_keys = self._df["full_path"].map(
+                lambda v: normalize_path_key(v) if pd.notna(v) and str(v).strip() else ""
+            )
+            mask = existing_keys.eq(path_key)
             if bool(mask.any()):
                 idx = int(self._df.index[mask][0])
                 self.update_row(idx, row)
@@ -537,16 +574,25 @@ class RecordingTableModel(QAbstractTableModel):
         return new_index
 
 
-    def update_row(self, df_index: int, updates: Dict[str, Any]) -> None:
-        """Update specific cells in a row by DataFrame index."""
+    def update_row(self, df_index: int, updates: Dict[str, Any]) -> bool:
+        """Update specific cells in a row by DataFrame index. True if any value changed."""
         if df_index not in self._df.index:
-            return
+            return False
+        changed = False
         for col, value in updates.items():
             if col not in self._df.columns:
                 self._df[col] = ""
+                changed = True
             if self._df[col].dtype != "object":
                 self._df[col] = self._df[col].astype("object")
-            self._df.at[df_index, col] = value
+            old = self._df.at[df_index, col]
+            old_s = "" if pd.isna(old) else str(old)
+            new_s = "" if value is None or (isinstance(value, float) and pd.isna(value)) else str(value)
+            if old_s != new_s:
+                self._df.at[df_index, col] = value
+                changed = True
+            ## END if value changed....
+
         ## END for col, value in updates.items()...
 
         # Recompute persisted status; keep in-flight overlay unless transcripts landed
@@ -560,7 +606,11 @@ class RecordingTableModel(QAbstractTableModel):
 
         if has_transcript_path_values(self._df.loc[df_index]):
             self._job_state.pop(int(df_index), None)
-        self._emit_row_changed(int(df_index))
+        if changed:
+            self._emit_row_changed(int(df_index))
+        ## END if changed....
+
+        return changed
 
 
     def get_dataframe(self) -> pd.DataFrame:

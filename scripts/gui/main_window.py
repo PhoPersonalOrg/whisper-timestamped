@@ -85,6 +85,7 @@ from scripts.gui.table_model import (
     DISPLAY_COLUMNS,
     RecordingFilterProxy,
     RecordingTableModel,
+    dedupe_filelist_rows,
     merge_source_csvs,
     order_df_indices_newest_first,
 )
@@ -93,6 +94,7 @@ from whisper_timestamped.app_config import (
     DEFAULT_TIMEZONE,
     SourceSpec,
     app_config_from_sources,
+    collapse_duplicate_csv_sources,
     default_csv_path_for_source,
     ensure_unique_source_id,
     find_source_id_by_audio_dir,
@@ -125,6 +127,7 @@ from scripts.transcript_outputs import (
     list_transcript_versions,
     transcript_status_columns,
 )
+from whisper_timestamped.path_keys import normalize_path_key
 from whisper_timestamped.recording_formats.completeness import (
     output_dir_for_format,
     upsert_filelist_csv_row,
@@ -168,6 +171,7 @@ class MainWindow(QMainWindow):
         self._scan_queue: List[str] = []
         self._transcribe_worker: Optional[TranscribeWorker] = None
         self._discover_worker: Optional[DiscoverTranscriptsWorker] = None
+        self._discovery_dirty: bool = False
         # Multi-directory sources: source_id -> SourceSpec (includes csv_path)
         self._sources: Dict[str, SourceSpec] = {}
         self._config_path: Optional[Path] = None
@@ -590,7 +594,12 @@ class MainWindow(QMainWindow):
     def _restore_prefs(self) -> None:
         """Apply persisted paths: reload last filelists into the table."""
         sources = self._prefs.get("sources") or {}
-        self._sources = dict(sources) if isinstance(sources, dict) else {}
+        self._sources = (
+            collapse_duplicate_csv_sources(dict(sources))
+            if isinstance(sources, dict)
+            else {}
+        )
+        self._prefs["sources"] = dict(self._sources)
         last = str(self._prefs.get("config_last_path") or "").strip()
         self._config_path = Path(last) if last else None
         self._config_name = str(self._prefs.get("config_name") or "").strip()
@@ -628,6 +637,7 @@ class MainWindow(QMainWindow):
 
     def _save_prefs(self) -> None:
         """Persist current path/filelist preferences."""
+        self._sources = collapse_duplicate_csv_sources(self._sources)
         self._prefs["sources"] = dict(self._sources)
         self._prefs["config_last_path"] = (
             str(self._config_path) if self._config_path else ""
@@ -1625,6 +1635,7 @@ class MainWindow(QMainWindow):
         if not jobs:
             return
 
+        self._discovery_dirty = False
         saved_out = self._prefs.get("transcribe_output_dir", "") or ""
         prefs_dir = Path(saved_out) if saved_out else None
         self._discover_worker = DiscoverTranscriptsWorker(
@@ -1646,7 +1657,10 @@ class MainWindow(QMainWindow):
 
 
     def _on_transcript_discovered(self, df_index: int, transcript_cols: dict) -> None:
-        self._model.update_row(df_index, transcript_cols)
+        if self._model.update_row(df_index, transcript_cols):
+            self._discovery_dirty = True
+        ## END if row columns changed....
+
         selection = self._table.selectionModel()
         if selection is not None and selection.hasSelection():
             proxy_index = selection.currentIndex()
@@ -1663,9 +1677,9 @@ class MainWindow(QMainWindow):
 
 
     def _on_discovery_finished(self, found: int) -> None:
-        if found:
+        if self._discovery_dirty:
             self._save_all_loaded_csvs()
-        ## END if found....
+        ## END if discovery dirty....
 
         self._update_status_bar()
         self._auto_size_columns()
@@ -2199,8 +2213,18 @@ class MainWindow(QMainWindow):
         """Write rows belonging to *csv_path* back to that filelist."""
         if "source_csv" not in df.columns:
             return
-        mask = df["source_csv"] == str(csv_path)
+        target_key = normalize_path_key(csv_path) or str(csv_path)
+        source_keys = df["source_csv"].map(
+            lambda v: normalize_path_key(v) if pd.notna(v) and str(v).strip() else ""
+        )
+        mask = source_keys.eq(target_key)
+        if not bool(mask.any()):
+            # Fallback for unresolved / string-identical paths.
+            mask = df["source_csv"].astype(str) == str(csv_path)
+        ## END if no normalized matches....
+
         subset = df[mask].drop(columns=["status", "format_id", "source_csv"], errors="ignore")
+        subset = dedupe_filelist_rows(subset)
         try:
             subset.to_csv(csv_path, index=False, encoding="utf-8")
         except OSError:
@@ -2212,10 +2236,18 @@ class MainWindow(QMainWindow):
         df = self._model.get_dataframe()
         if df.empty or "source_csv" not in df.columns:
             return
+        seen_keys: set[str] = set()
         for csv_str in df["source_csv"].dropna().unique():
-            if not str(csv_str).strip():
+            text = str(csv_str).strip()
+            if not text:
                 continue
-            self._write_source_csv(df, Path(str(csv_str).strip()))
+            key = normalize_path_key(text) or text.replace("\\", "/").lower()
+            if key in seen_keys:
+                continue
+            ## END if already wrote this csv....
+
+            seen_keys.add(key)
+            self._write_source_csv(df, Path(text))
         ## END for csv_str in unique source_csv....
 
 

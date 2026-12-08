@@ -17,6 +17,7 @@ from scripts.gui.idle import (
 )
 from whisper_timestamped.app_config import (
     SourceSpec,
+    collapse_duplicate_csv_sources,
     sources_from_legacy_loaded_csvs,
     sources_from_prefs_list,
     sources_to_prefs_list,
@@ -259,6 +260,14 @@ def save_prefs(prefs: Dict[str, Any]) -> None:
 
     sources = prefs.get("sources") or {}
     if isinstance(sources, dict):
+        sources = collapse_duplicate_csv_sources(
+            {
+                sid: spec
+                for sid, spec in sources.items()
+                if isinstance(spec, SourceSpec)
+            }
+        )
+        prefs["sources"] = sources
         s.setValue("sources", json.dumps(sources_to_prefs_list(sources)))
         # Keep legacy loaded_csvs in sync for older builds / migration.
         legacy = {

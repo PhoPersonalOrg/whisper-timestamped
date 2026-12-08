@@ -10,6 +10,7 @@ from pathlib import Path
 from whisper_timestamped.app_config import (
     SourceSpec,
     app_config_from_sources,
+    collapse_duplicate_csv_sources,
     default_csv_path_for_source,
     load_app_config,
     save_app_config,
@@ -20,7 +21,9 @@ from whisper_timestamped.app_config import (
     upsert_source,
     validate_sources,
 )
-from scripts.gui.table_model import merge_source_csvs
+from scripts.gui.table_model import dedupe_filelist_rows, load_format_csv, merge_source_csvs
+from whisper_timestamped.path_keys import normalize_path_key
+from whisper_timestamped.recording_formats.completeness import upsert_filelist_csv_row
 
 
 class TestAppConfigRoundTrip(unittest.TestCase):
@@ -162,10 +165,129 @@ class TestLegacyMigration(unittest.TestCase):
                 {"voice_memos": csv_path, "ios_whisper_app": csv_path}
             )
 
-        self.assertEqual(len(sources), 2)
-        self.assertIn("voice_memos", sources)
-        self.assertEqual(sources["voice_memos"].csv_path, str(csv_path))
-        self.assertEqual(sources["voice_memos"].audio_dir, "")
+        # Same csv_path collapses to one source (avoids load/save doubling).
+        self.assertEqual(len(sources), 1)
+        only = next(iter(sources.values()))
+        self.assertEqual(only.csv_path, str(csv_path))
+        self.assertEqual(only.audio_dir, "")
+
+
+class TestCollapseAndDedupe(unittest.TestCase):
+    def test_collapse_duplicate_csv_sources_prefers_audio_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "list.csv"
+            csv_path.write_text("name,full_path\na,/tmp/a.m4a\n", encoding="utf-8")
+            sources = {
+                "legacy": SourceSpec(
+                    id="legacy",
+                    audio_dir="",
+                    format_id="ios_whisper_app",
+                    csv_path=str(csv_path),
+                ),
+                "with_dir": SourceSpec(
+                    id="with_dir",
+                    audio_dir=str(Path(tmp) / "ACTIVE"),
+                    format_id="ios_whisper_app",
+                    csv_path=str(csv_path),
+                    timezone="America/Los_Angeles",
+                ),
+            }
+            collapsed = collapse_duplicate_csv_sources(sources)
+
+        self.assertEqual(len(collapsed), 1)
+        kept = next(iter(collapsed.values()))
+        self.assertEqual(kept.id, "with_dir")
+        self.assertTrue(kept.audio_dir)
+        self.assertEqual(kept.timezone, "America/Los_Angeles")
+
+    def test_merge_same_csv_path_twice_loads_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "shared.csv"
+            csv_path.write_text(
+                "name,full_path\n"
+                "one,/tmp/one.m4a\n"
+                "one_dup,/tmp/one.m4a\n"
+                "two,/tmp/two.m4a\n",
+                encoding="utf-8",
+            )
+            sources = {
+                "a": SourceSpec(
+                    id="a",
+                    audio_dir="",
+                    format_id="ios_whisper_app",
+                    csv_path=str(csv_path),
+                ),
+                "b": SourceSpec(
+                    id="b",
+                    audio_dir=str(root / "audio"),
+                    format_id="ios_whisper_app",
+                    csv_path=str(csv_path),
+                ),
+            }
+            entries = sources_to_loaded_csv_entries(sources)
+            df = merge_source_csvs(entries)
+
+        self.assertEqual(len(df), 2)
+        self.assertEqual(df["full_path"].map(normalize_path_key).nunique(), 2)
+
+    def test_dedupe_filelist_rows_keeps_last(self):
+        import pandas as pd
+
+        df = pd.DataFrame(
+            {
+                "name": ["a", "a2", "b"],
+                "full_path": [
+                    r"C:\audio\rec.m4a",
+                    r"C:/audio/rec.m4a",
+                    r"C:\audio\other.m4a",
+                ],
+                "transcript_txt": ["old.txt", "new.txt", ""],
+            }
+        )
+        out = dedupe_filelist_rows(df)
+        self.assertEqual(len(out), 2)
+        kept = out[out["name"].isin(["a", "a2"])].iloc[0]
+        self.assertEqual(kept["transcript_txt"], "new.txt")
+
+    def test_load_format_csv_dedupes_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "dup.csv"
+            csv_path.write_text(
+                "name,full_path,transcript_txt\n"
+                "a,/tmp/a.m4a,old.txt\n"
+                "a,/tmp/a.m4a,new.txt\n"
+                "b,/tmp/b.m4a,\n",
+                encoding="utf-8",
+            )
+            df = load_format_csv(csv_path, "ios_whisper_app")
+
+        self.assertEqual(len(df), 2)
+        a_row = df[df["full_path"].astype(str).str.contains("a.m4a")].iloc[0]
+        self.assertEqual(a_row["transcript_txt"], "new.txt")
+
+    def test_upsert_filelist_matches_slash_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "list.csv"
+            csv_path.write_text(
+                "name,full_path,size_bytes\nrec," + str(Path(tmp) / "rec.m4a").replace("\\", "/") + ",1\n",
+                encoding="utf-8",
+            )
+            media = Path(tmp) / "rec.m4a"
+            media.write_bytes(b"x")
+            upsert_filelist_csv_row(
+                csv_path,
+                {
+                    "name": "rec",
+                    "full_path": str(media),  # native separators
+                    "size_bytes": "2",
+                },
+            )
+            import pandas as pd
+
+            df = pd.read_csv(csv_path)
+            self.assertEqual(len(df), 1)
+            self.assertEqual(str(df.iloc[0]["size_bytes"]), "2")
 
 
 class TestWatchSync(unittest.TestCase):
