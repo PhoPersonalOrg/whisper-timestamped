@@ -951,13 +951,34 @@ class MainWindow(QMainWindow):
         self._auto_queue_seen.add(int(df_index))
         self._drain_auto_queue()
 
+    def _prefs_output_dir(self) -> Optional[Path]:
+        """Settings 'Default output dir' when set; else None."""
+        saved = str(self._prefs.get("transcribe_output_dir", "") or "").strip()
+        return Path(saved) if saved else None
+
+    def _default_output_dir_for_selection(self, selected_df: pd.DataFrame) -> Path:
+        """
+        Resolve transcription output dir for a manual/auto batch.
+
+        Preference order matches Settings: prefs override CSV/format defaults.
+        """
+        prefs = self._prefs_output_dir()
+        if prefs is not None:
+            return prefs
+        first_csv = selected_df.iloc[0].get("source_csv", "")
+        if pd.notna(first_csv) and str(first_csv).strip():
+            return csv_derived_output_dir(Path(str(first_csv).strip()))
+        return Path("transcriptions")
+
     def _output_dir_for_row(self, row: pd.Series) -> Path:
+        prefs = self._prefs_output_dir()
+        if prefs is not None:
+            return prefs
         format_id = str(row.get("format_id") or "")
         try:
             fmt = get_format(format_id)
         except KeyError:
-            saved = self._prefs.get("transcribe_output_dir", "") or ""
-            return Path(saved) if saved else Path("transcriptions")
+            return Path("transcriptions")
         full_path = Path(str(row.get("full_path") or ""))
         return output_dir_for_format(fmt, self._watch_root_for(format_id, full_path))
 
@@ -1898,13 +1919,8 @@ class MainWindow(QMainWindow):
         source_rows = order_df_indices_newest_first(df, source_rows)
         selected_df = df.loc[source_rows].copy()
 
-        # Determine output dir from the first row's source CSV
-        first_csv = selected_df.iloc[0].get("source_csv", "")
-        if pd.notna(first_csv) and str(first_csv).strip():
-            default_out = csv_derived_output_dir(Path(str(first_csv).strip()))
-        else:
-            saved_out = self._prefs.get("transcribe_output_dir", "") or ""
-            default_out = Path(saved_out) if saved_out else Path("transcriptions")
+        # Prefs (Settings → Default output dir) win over CSV/format H: defaults.
+        default_out = self._default_output_dir_for_selection(selected_df)
 
         version_policy = VERSION_POLICY_SKIP_IF_EXISTS
         promote_hash = None

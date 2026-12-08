@@ -38,6 +38,7 @@ import copy
 import re
 import shutil
 import json
+import inspect
 
 # Constant variables
 from whisper.utils import format_timestamp
@@ -2079,7 +2080,17 @@ def _sanitize_silero_hub_cache(repo_or_dir_master):
 
 
 _silero_vad_model = {}
+_silero_get_speech_ts = None
 _has_onnx = None
+
+
+def _try_load_silero_from_package(onnx):
+    """Load default Silero via the installed ``silero-vad`` package (no torch.hub)."""
+    from silero_vad import load_silero_vad, get_speech_timestamps
+
+    return load_silero_vad(onnx=onnx), get_speech_timestamps
+
+
 def get_vad_segments(audio,
     sample_rate=SAMPLE_RATE,
     output_sample=False,
@@ -2133,55 +2144,80 @@ def get_vad_segments(audio,
             else:
                 onnx=False
 
-            # Choose silero version because of problems with version 4, see  https://github.com/linto-ai/whisper-timestamped/issues/74
-            torch_home = os.environ.get('TORCH_HOME', '~/.cache/torch')
-            repo_or_dir_master = os.path.expanduser(torch_home + "/hub/snakers4_silero-vad_master")
-            repo_or_dir_specific = os.path.expanduser(torch_home + f"/hub/snakers4_silero-vad_{version}") if version else repo_or_dir_master
-            repo_or_dir = repo_or_dir_specific
-            _sanitize_silero_hub_cache(repo_or_dir_master)
-            tmp_folder = None
-            def apply_folder_hack():
-                nonlocal tmp_folder
-                if os.path.lexists(repo_or_dir_master):
-                    tmp_folder = repo_or_dir_master + ".tmp"
-                    if os.path.lexists(tmp_folder):
-                        if os.path.islink(tmp_folder) or os.path.isfile(tmp_folder):
-                            os.unlink(tmp_folder)
-                        else:
-                            shutil.rmtree(tmp_folder)
-                    shutil.move(repo_or_dir_master, tmp_folder)
-                # Make a symlink to the v3.1 model, otherwise it fails
-                input_exists = os.path.exists(repo_or_dir_specific)
-                if not input_exists:
-                    # Make dummy file for the symlink to work
-                    os.makedirs(repo_or_dir_specific, exist_ok=True)
-                os.symlink(repo_or_dir_specific, repo_or_dir_master)
-                if not input_exists:
-                    shutil.rmtree(repo_or_dir_specific)
+            # Default (unversioned) silero: prefer the already-declared silero-vad
+            # dependency. torch.hub.load with trust_repo="check" prompts y/N and
+            # fails in GUI / non-interactive runs (Torch 2.x trusted_list).
+            if version is None:
+                try:
+                    silero_vad_model, get_speech_ts = _try_load_silero_from_package(onnx)
+                    _silero_vad_model[version] = silero_vad_model
+                    _silero_get_speech_ts = get_speech_ts
+                except Exception as pkg_err:
+                    logger.info(
+                        "silero-vad package load failed (%s); falling back to torch.hub",
+                        pkg_err,
+                    )
 
-            source = "local"
-            if not _is_usable_silero_hub_dir(repo_or_dir):
-                # Load specific version of silero
-                repo_or_dir = f"snakers4/silero-vad:{version}" if version else "snakers4/silero-vad"
-                source = "github"
-            if need_folder_hack:
-                apply_folder_hack()
-            try:
-                silero_vad_model, utils = torch.hub.load(repo_or_dir=repo_or_dir, model="silero_vad", onnx=onnx, source=source)
-                _silero_vad_model[version] = silero_vad_model
-            except ImportError as err:
-                raise RuntimeError(f"Please install what is needed to use the silero VAD (or use another VAD method)") from err
-            except Exception as err:
-                raise RuntimeError(f"Problem when installing silero with version {version}. Check versions here: https://github.com/snakers4/silero-vad/wiki/Version-history-and-Available-Models") from err
-            finally:
+            if _silero_vad_model.get(version) is None:
+                # Choose silero version because of problems with version 4, see  https://github.com/linto-ai/whisper-timestamped/issues/74
+                torch_home = os.environ.get('TORCH_HOME', '~/.cache/torch')
+                repo_or_dir_master = os.path.expanduser(torch_home + "/hub/snakers4_silero-vad_master")
+                repo_or_dir_specific = os.path.expanduser(torch_home + f"/hub/snakers4_silero-vad_{version}") if version else repo_or_dir_master
+                repo_or_dir = repo_or_dir_specific
+                _sanitize_silero_hub_cache(repo_or_dir_master)
+                tmp_folder = None
+                def apply_folder_hack():
+                    nonlocal tmp_folder
+                    if os.path.lexists(repo_or_dir_master):
+                        tmp_folder = repo_or_dir_master + ".tmp"
+                        if os.path.lexists(tmp_folder):
+                            if os.path.islink(tmp_folder) or os.path.isfile(tmp_folder):
+                                os.unlink(tmp_folder)
+                            else:
+                                shutil.rmtree(tmp_folder)
+                        shutil.move(repo_or_dir_master, tmp_folder)
+                    # Make a symlink to the v3.1 model, otherwise it fails
+                    input_exists = os.path.exists(repo_or_dir_specific)
+                    if not input_exists:
+                        # Make dummy file for the symlink to work
+                        os.makedirs(repo_or_dir_specific, exist_ok=True)
+                    os.symlink(repo_or_dir_specific, repo_or_dir_master)
+                    if not input_exists:
+                        shutil.rmtree(repo_or_dir_specific)
+
+                source = "local"
+                if not _is_usable_silero_hub_dir(repo_or_dir):
+                    # Load specific version of silero
+                    repo_or_dir = f"snakers4/silero-vad:{version}" if version else "snakers4/silero-vad"
+                    source = "github"
                 if need_folder_hack:
-                    if os.path.lexists(repo_or_dir_master) and os.path.islink(repo_or_dir_master):
-                        os.unlink(repo_or_dir_master)
-                    if tmp_folder and os.path.isdir(tmp_folder) and not os.path.lexists(repo_or_dir_master):
-                        shutil.move(tmp_folder, repo_or_dir_master)
-            assert os.path.isdir(repo_or_dir_specific), f"Unexpected situation: missing {repo_or_dir_specific}"
-
-            _silero_get_speech_ts = utils[0]
+                    apply_folder_hack()
+                try:
+                    # trust_repo=True avoids interactive y/N prompt when the repo
+                    # is not yet on Torch Hub's trusted_list (GUI / batch runs).
+                    hub_kwargs = {}
+                    if "trust_repo" in inspect.signature(torch.hub.load).parameters:
+                        hub_kwargs["trust_repo"] = True
+                    silero_vad_model, utils = torch.hub.load(
+                        repo_or_dir=repo_or_dir,
+                        model="silero_vad",
+                        onnx=onnx,
+                        source=source,
+                        **hub_kwargs,
+                    )
+                    _silero_vad_model[version] = silero_vad_model
+                    _silero_get_speech_ts = utils[0]
+                except ImportError as err:
+                    raise RuntimeError(f"Please install what is needed to use the silero VAD (or use another VAD method)") from err
+                except Exception as err:
+                    raise RuntimeError(f"Problem when installing silero with version {version}. Check versions here: https://github.com/snakers4/silero-vad/wiki/Version-history-and-Available-Models") from err
+                finally:
+                    if need_folder_hack:
+                        if os.path.lexists(repo_or_dir_master) and os.path.islink(repo_or_dir_master):
+                            os.unlink(repo_or_dir_master)
+                        if tmp_folder and os.path.isdir(tmp_folder) and not os.path.lexists(repo_or_dir_master):
+                            shutil.move(tmp_folder, repo_or_dir_master)
+                assert os.path.isdir(repo_or_dir_specific), f"Unexpected situation: missing {repo_or_dir_specific}"
 
         # Cheap normalization of the volume
         audio = audio / max(0.1, audio.abs().max())
