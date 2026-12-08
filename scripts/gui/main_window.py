@@ -71,6 +71,7 @@ from scripts.gui.idle import (
     should_start_auto,
 )
 from scripts.gui.preferences import (
+    DEFAULT_EXIT_WHEN_FINISHED,
     DEFAULT_TRANSCRIBE_BACKEND,
     DEFAULT_TRANSCRIBE_MODE,
     DEFAULT_TRANSCRIBE_MODEL,
@@ -307,6 +308,17 @@ class MainWindow(QMainWindow):
         self._cancel_transcribe_btn.setEnabled(False)
         self._cancel_transcribe_btn.clicked.connect(self._on_cancel_transcription)
         toolbar.addWidget(self._cancel_transcribe_btn)
+
+        toolbar.addWidget(QLabel("  "))
+        self._exit_when_finished_cb = QCheckBox("Exit when Finished")
+        self._exit_when_finished_cb.setToolTip(
+            "Quit after a manual Transcribe Selected / Transcribe All Pending "
+            "batch completes. Does not affect tray auto-transcribe."
+        )
+        self._exit_when_finished_cb.toggled.connect(
+            self._on_exit_when_finished_toggled
+        )
+        toolbar.addWidget(self._exit_when_finished_cb)
 
         toolbar.addSeparator()
 
@@ -586,6 +598,7 @@ class MainWindow(QMainWindow):
         self._config_name = str(self._prefs.get("config_name") or "").strip()
         self._config_dirty = False
         self._apply_hidden_columns()
+        self._sync_exit_when_finished_checkbox()
         self._update_window_title()
         if any(s.csv_path and Path(s.csv_path).is_file() for s in self._sources.values()):
             self._reload_merged_data()
@@ -599,6 +612,18 @@ class MainWindow(QMainWindow):
             self._status_label.setText(
                 "Ready — Open Config, Scan Audio Dir, or Load CSV to get started"
             )
+
+    def _sync_exit_when_finished_checkbox(self) -> None:
+        enabled = bool(
+            self._prefs.get("exit_when_finished", DEFAULT_EXIT_WHEN_FINISHED)
+        )
+        self._exit_when_finished_cb.blockSignals(True)
+        self._exit_when_finished_cb.setChecked(enabled)
+        self._exit_when_finished_cb.blockSignals(False)
+
+    def _on_exit_when_finished_toggled(self, enabled: bool) -> None:
+        self._prefs["exit_when_finished"] = bool(enabled)
+        self._save_prefs()
 
 
     def _save_prefs(self) -> None:
@@ -719,6 +744,9 @@ class MainWindow(QMainWindow):
             low_priority=bool(
                 self._prefs.get("watch_low_priority", DEFAULT_LOW_PRIORITY)
             ),
+            exit_when_finished=bool(
+                self._prefs.get("exit_when_finished", DEFAULT_EXIT_WHEN_FINISHED)
+            ),
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -733,7 +761,9 @@ class MainWindow(QMainWindow):
         self._prefs["transcribe_model"] = dlg.transcribe_model()
         self._prefs["transcribe_crisper_mode"] = dlg.transcribe_crisper_mode()
         self._prefs["transcribe_output_dir"] = dlg.transcribe_output_dir()
+        self._prefs["exit_when_finished"] = dlg.exit_when_finished()
         self._save_prefs()
+        self._sync_exit_when_finished_checkbox()
         if sys.platform == "win32":
             ok = set_start_with_windows(dlg.start_with_windows())
             if not ok and dlg.start_with_windows():
@@ -2092,8 +2122,19 @@ class MainWindow(QMainWindow):
         self._status_label.setText(f"Transcription complete: {summary}")
         self._log_text.appendPlainText(f"\n✓ Done — {summary}")
         self._auto_size_columns()
+        origin = self._transcribe_origin
         self._transcribe_origin = ""
         self._update_tray_tooltip()
+        should_exit = (
+            origin == "manual"
+            and bool(self._prefs.get("exit_when_finished", DEFAULT_EXIT_WHEN_FINISHED))
+        )
+        if should_exit:
+            self._log_text.appendPlainText("Exit when Finished — quitting…")
+            QTimer.singleShot(400, self._quit_from_tray)
+            return
+        ## END if should_exit....
+
         QTimer.singleShot(0, self._drain_auto_queue)
         self._start_waveform_prefetch()
 

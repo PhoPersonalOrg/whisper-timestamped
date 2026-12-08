@@ -79,6 +79,7 @@ class TestSettingsDialogAccessors(unittest.TestCase):
             run_when="always",
             idle_seconds=120,
             low_priority=False,
+            exit_when_finished=True,
         )
         self.assertFalse(dlg.auto_transcribe())
         self.assertFalse(dlg.start_with_windows())
@@ -90,6 +91,7 @@ class TestSettingsDialogAccessors(unittest.TestCase):
         self.assertEqual(dlg.run_when(), "always")
         self.assertEqual(dlg.idle_seconds(), 120)
         self.assertFalse(dlg.low_priority())
+        self.assertTrue(dlg.exit_when_finished())
         self.assertEqual(dlg.folders(), folders)
         dlg.close()
 

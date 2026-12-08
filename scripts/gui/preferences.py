@@ -30,6 +30,7 @@ from whisper_timestamped.recording_formats.completeness import (
 DEFAULT_TRANSCRIBE_BACKEND = "cohere"
 DEFAULT_TRANSCRIBE_MODEL = "cohere-transcribe-2"
 DEFAULT_TRANSCRIBE_MODE = "verbatim"
+DEFAULT_EXIT_WHEN_FINISHED = False
 COHERE_MODEL_PLACEHOLDER = (
     "cohere-transcribe-2 or cohere-transcribe-2-nano "
     "(or CohereLabs/cohere-transcribe-2.0[-nano])"
@@ -180,6 +181,10 @@ def load_prefs() -> Dict[str, Any]:
             s.value("transcribe/crisper_mode", DEFAULT_TRANSCRIBE_MODE)
             or DEFAULT_TRANSCRIBE_MODE
         ),
+        "exit_when_finished": _coerce_bool(
+            s.value("transcribe/exit_when_finished", DEFAULT_EXIT_WHEN_FINISHED),
+            DEFAULT_EXIT_WHEN_FINISHED,
+        ),
         "watch_enabled": watch_enabled,
         "watch_folders": _load_watch_folders(s),
         "watch_run_when": normalize_run_when(
@@ -225,6 +230,10 @@ def save_prefs(prefs: Dict[str, Any]) -> None:
             prefs.get("transcribe_crisper_mode", DEFAULT_TRANSCRIBE_MODE)
             or DEFAULT_TRANSCRIBE_MODE
         ),
+    )
+    s.setValue(
+        "transcribe/exit_when_finished",
+        bool(prefs.get("exit_when_finished", DEFAULT_EXIT_WHEN_FINISHED)),
     )
     s.setValue("watch/enabled", bool(prefs.get("watch_enabled", True)))
     s.setValue(

@@ -39,6 +39,7 @@ from scripts.gui.idle import (
 )
 from scripts.gui.preferences import (
     COHERE_MODEL_PLACEHOLDER,
+    DEFAULT_EXIT_WHEN_FINISHED,
     DEFAULT_TRANSCRIBE_BACKEND,
     DEFAULT_TRANSCRIBE_MODE,
     DEFAULT_TRANSCRIBE_MODEL,
@@ -76,6 +77,7 @@ class SettingsDialog(QDialog):
         start_with_windows: bool = False,
         show_autostart: bool = True,
         scan_timezone: str = "America/Los_Angeles",
+        exit_when_finished: bool = DEFAULT_EXIT_WHEN_FINISHED,
         transcribe_backend: str = DEFAULT_TRANSCRIBE_BACKEND,
         transcribe_model: str = DEFAULT_TRANSCRIBE_MODEL,
         transcribe_crisper_mode: str = DEFAULT_TRANSCRIBE_MODE,
@@ -99,6 +101,7 @@ class SettingsDialog(QDialog):
                 start_with_windows=start_with_windows,
                 show_autostart=show_autostart,
                 scan_timezone=scan_timezone,
+                exit_when_finished=exit_when_finished,
             ),
             "General",
         )
@@ -140,6 +143,7 @@ class SettingsDialog(QDialog):
         start_with_windows: bool,
         show_autostart: bool,
         scan_timezone: str,
+        exit_when_finished: bool,
     ) -> QWidget:
         tab = QWidget()
         form = QFormLayout(tab)
@@ -148,6 +152,16 @@ class SettingsDialog(QDialog):
         self._auto_cb = QCheckBox("Auto-transcribe completed recordings")
         self._auto_cb.setChecked(bool(auto_transcribe))
         form.addRow(self._auto_cb)
+
+        self._exit_when_finished_cb = QCheckBox(
+            "Exit when Finished (manual Transcribe only)"
+        )
+        self._exit_when_finished_cb.setChecked(bool(exit_when_finished))
+        self._exit_when_finished_cb.setToolTip(
+            "Quit the app after a manual Transcribe Selected / "
+            "Transcribe All Pending batch completes. Auto-transcribe stays running."
+        )
+        form.addRow(self._exit_when_finished_cb)
 
         self._autostart_cb: Optional[QCheckBox] = None
         if show_autostart:
@@ -474,6 +488,9 @@ class SettingsDialog(QDialog):
 
     def auto_transcribe(self) -> bool:
         return self._auto_cb.isChecked()
+
+    def exit_when_finished(self) -> bool:
+        return self._exit_when_finished_cb.isChecked()
 
     def start_with_windows(self) -> bool:
         if self._autostart_cb is None:

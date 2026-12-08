@@ -193,6 +193,7 @@ class TestWatchIdlePrefs(unittest.TestCase):
         self.assertEqual(prefs["transcribe_backend"], DEFAULT_TRANSCRIBE_BACKEND)
         self.assertEqual(prefs["transcribe_model"], DEFAULT_TRANSCRIBE_MODEL)
         self.assertEqual(prefs["transcribe_crisper_mode"], DEFAULT_TRANSCRIBE_MODE)
+        self.assertFalse(prefs["exit_when_finished"])
 
     def test_round_trip_new_keys(self):
         payload = {
@@ -205,6 +206,7 @@ class TestWatchIdlePrefs(unittest.TestCase):
             "transcribe_backend": "openai-whisper",
             "transcribe_model": "medium.en",
             "transcribe_crisper_mode": "intended",
+            "exit_when_finished": True,
             "watch_enabled": True,
             "watch_folders": [],
             "watch_run_when": "always",
@@ -237,6 +239,7 @@ class TestWatchIdlePrefs(unittest.TestCase):
         self.assertEqual(loaded["transcribe_model"], "medium.en")
         self.assertEqual(loaded["transcribe_crisper_mode"], "intended")
         self.assertEqual(loaded["transcribe_output_dir"], "C:/tmp/transcripts")
+        self.assertTrue(loaded["exit_when_finished"])
 
 
 if __name__ == "__main__":
