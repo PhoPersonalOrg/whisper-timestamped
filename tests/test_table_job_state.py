@@ -193,6 +193,9 @@ class TestFormatCreatedAgo(unittest.TestCase):
         self.assertEqual(self._ago(""), "")
         self.assertEqual(self._ago("not-a-date"), "")
         self.assertEqual(format_created_ago(None, now=self.NOW), "")
+        # pandas NaT subclasses datetime; must not crash scrolling/display.
+        self.assertEqual(format_created_ago(pd.NaT, now=self.NOW), "")
+        self.assertEqual(format_created_ago(pd.Timestamp("NaT"), now=self.NOW), "")
 
     def test_under_one_hour_and_future_skew(self):
         self.assertEqual(self._ago("2026-10-22 10:30:00"), "<1 hr ago")

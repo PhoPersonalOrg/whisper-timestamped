@@ -33,6 +33,15 @@ def parse_created_datetime(value: Any) -> Optional[datetime]:
     """Parse a filelist creation timestamp into naive local wall-clock time."""
     if value is None:
         return None
+    # Must run before isinstance(..., datetime): pandas NaT/NaT Timestamps
+    # subclass datetime but are not usable wall-clock values.
+    try:
+        if pd.isna(value):
+            return None
+    except (ValueError, TypeError):
+        pass
+    ## END try pd.isna....
+
     if isinstance(value, datetime):
         dt = value
         if getattr(dt, "tzinfo", None) is not None:
@@ -40,13 +49,8 @@ def parse_created_datetime(value: Any) -> Optional[datetime]:
         return dt
     ## END if datetime....
 
-    try:
-        if pd.isna(value):
-            return None
-    except (ValueError, TypeError):
-        pass
     text = str(value).strip()
-    if not text:
+    if not text or text.lower() in {"nat", "nan", "none"}:
         return None
     parsed = pd.to_datetime(text, errors="coerce")
     if pd.isna(parsed):
@@ -646,9 +650,17 @@ class RecordingTableModel(QAbstractTableModel):
                 return format_created_display(raw_value)
             if col_name == "ago":
                 cached_dt = self._df.iloc[row].get("_created_dt", None)
-                if cached_dt is not None and not (isinstance(cached_dt, float) and pd.isna(cached_dt)):
+                try:
+                    cached_ok = cached_dt is not None and not pd.isna(cached_dt)
+                except (ValueError, TypeError):
+                    cached_ok = cached_dt is not None
+                ## END try pd.isna cached_dt....
+
+                if cached_ok:
                     return format_created_ago(cached_dt)
-                return format_created_ago(self._df.iloc[row].get("extracted_creation_time", ""))
+                return format_created_ago(
+                    self._df.iloc[row].get("extracted_creation_time", "")
+                )
             if pd.isna(raw_value):
                 return ""
             return str(raw_value)
