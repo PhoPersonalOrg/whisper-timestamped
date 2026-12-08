@@ -3407,5 +3407,23 @@ def filtered_keys(result, keys = [
     return result
 
 
+# ``import whisper_timestamped as whisper`` exposes this file as
+# ``whisper.transcribe`` (the submodule). Make that module object callable so
+# ``whisper.transcribe(...)`` still invokes ``transcribe_timestamped`` after
+# ``from whisper_timestamped.transcribe import ...`` has bound the submodule.
+import types as _types
+
+
+class _CallableTranscribeModule(_types.ModuleType):
+    def __call__(self, *args, **kwargs):
+        return transcribe_timestamped(*args, **kwargs)
+
+
+_this = sys.modules[__name__]
+if not isinstance(_this, _CallableTranscribeModule):
+    _this.__class__ = _CallableTranscribeModule
+## END make whisper.transcribe module callable....
+
+
 if __name__ == "__main__":
     cli()

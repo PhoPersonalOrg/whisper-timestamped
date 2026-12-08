@@ -35,6 +35,11 @@ __all__ = [
 ]
 
 # name -> (module, attribute). Relative modules are resolved against this package.
+#
+# ``transcribe`` is intentionally NOT listed here: importing
+# ``whisper_timestamped.transcribe`` binds that name to the submodule, which
+# would shadow a lazy function attribute and make ``whisper.transcribe(...)``
+# raise TypeError: 'module' object is not callable. Use the thin wrapper below.
 _LAZY_ATTRS = {
     "available_models": ("whisper", "available_models"),
     "_download": ("whisper", "_download"),
@@ -55,10 +60,16 @@ _LAZY_ATTRS = {
     "Whisper": ("whisper.model", "Whisper"),
     "ModelDimensions": ("whisper.model", "ModelDimensions"),
     "transcribe_timestamped": ("whisper_timestamped.transcribe", "transcribe_timestamped"),
-    "transcribe": ("whisper_timestamped.transcribe", "transcribe_timestamped"),
     "load_model": ("whisper_timestamped.transcribe", "load_model"),
     "__version__": ("whisper_timestamped.transcribe", "__version__"),
 }
+
+
+def transcribe(*args: Any, **kwargs: Any) -> Any:
+    """Lazy alias for ``transcribe_timestamped`` (must not collide with the submodule)."""
+    from whisper_timestamped.transcribe import transcribe_timestamped as _transcribe
+
+    return _transcribe(*args, **kwargs)
 
 
 def __getattr__(name: str) -> Any:
