@@ -1,4 +1,5 @@
 import argparse
+import gc
 import json
 import os
 import re
@@ -336,6 +337,68 @@ def _invoke_job_cb(callback: Optional[Callable], *args) -> None:
         print(f"  ~ Job callback error: {type(exc).__name__}: {exc}")
 
 
+# One loaded model per process: repeated process_recordings() calls (reprocess
+# groups, GUI batches, watcher events) must not reload multi-GB weights each time.
+_MODEL_CACHE: Dict[tuple, object] = {}
+
+
+def release_memory() -> None:
+    """Collect Python garbage and return cached CUDA blocks to the driver."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def release_cached_models() -> None:
+    """Drop the cached transcription model and free its memory."""
+    _MODEL_CACHE.clear()
+    release_memory()
+
+
+def _get_or_load_model(
+    *,
+    backend: str,
+    model_name: str,
+    model_path_root: Path,
+    device: str,
+    crisper_runtime: str,
+    show_root: bool,
+):
+    key = (backend, model_name, str(model_path_root), device, crisper_runtime)
+    cached = _MODEL_CACHE.get(key)
+    if cached is not None:
+        print(f"Reusing loaded model {model_name!r} (backend={backend}, device={device})")
+        return cached
+    ## END if cached....
+
+    if _MODEL_CACHE:
+        release_cached_models()
+    ## END if other model cached....
+
+    print(
+        f"Loading Whisper model {model_name!r} (backend={backend}, device={device}"
+        + (f", model_path_root='{model_path_root.as_posix()}'" if show_root else "")
+        + ")..."
+    )
+    t0_model = time.perf_counter()
+    model = whisper.load_model(
+        model_name,
+        download_root=str(model_path_root),
+        device=device,
+        backend=backend,
+        crisper_runtime=crisper_runtime,
+    )
+    runtime_note = ""
+    if backend == "crisperwhisper" and hasattr(model, "runtime"):
+        runtime_note = f" crisper_runtime={model.runtime!r}"
+    print(
+        f"Whisper model loaded.{runtime_note} "
+        f"(Model load: {time.perf_counter() - t0_model:.1f}s)"
+    )
+    _MODEL_CACHE[key] = model
+    return model
+
+
 def process_recordings(
     recordings_dir: Optional[Path] = None,
     output_dir=None,
@@ -503,25 +566,13 @@ def process_recordings(
     if backend not in _hf_backends:
         assert model_path_root.exists()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(
-        f"Loading Whisper model {model_name!r} (backend={backend}, device={device}"
-        + (f", model_path_root='{model_path_root.as_posix()}'" if backend not in _hf_backends else "")
-        + ")..."
-    )
-    t0_model = time.perf_counter()
-    model = whisper.load_model(
-        model_name,
-        download_root=str(model_path_root),
-        device=device,
+    model = _get_or_load_model(
         backend=backend,
+        model_name=model_name,
+        model_path_root=model_path_root,
+        device=device,
         crisper_runtime=crisper_runtime,
-    )
-    runtime_note = ""
-    if backend == "crisperwhisper" and hasattr(model, "runtime"):
-        runtime_note = f" crisper_runtime={model.runtime!r}"
-    print(
-        f"Whisper model loaded.{runtime_note} "
-        f"(Model load: {time.perf_counter() - t0_model:.1f}s)"
+        show_root=backend not in _hf_backends,
     )
 
     # Preload Silero VAD so first-file transcribe does not stall with no progress
@@ -610,6 +661,7 @@ def process_recordings(
 
             print(f"\nProcessing: {audio_path.name} (base_name={base_name!r})")
             interrupt.current_base_name = base_name
+            transcribed = False
             try:
                 ## try making a symlink with an EDF+ compatible formatted name: https://www.edfplus.info/specs/video.html
                 try:
@@ -694,6 +746,7 @@ def process_recordings(
                 if first_file_timed:
                     print("  Running VAD and transcription...")
                 print("  Loading audio...")
+                transcribed = True
                 t0_audio = time.perf_counter()
                 audio = whisper.load_audio(str(audio_path))
                 print("  Audio loaded.")
@@ -806,6 +859,11 @@ def process_recordings(
                     on_file_error, callback_idx, f"{type(e).__name__}: {e}"
                 )
                 continue
+            finally:
+                if transcribed:
+                    audio = result = None
+                    release_memory()
+                ## END if transcribed....
             ## END try/except per file....
         ## END for job_i, (audio_path, base_name, persist_idx, callback_idx) in enumerate....
 
