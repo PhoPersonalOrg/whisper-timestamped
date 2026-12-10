@@ -44,6 +44,27 @@ uv run python scripts/process_recordings.py \
 
 Provide **at most one** of `--filelist` or `--recordings_dir`. When neither is set, the format’s default input mode is used (filelist formats pick the newest matching CSV by mtime).
 
+## Reprocess non-Cohere transcripts
+
+Scan GUI watch folders / sources for **active** transcripts that were not produced by a Cohere-family backend (`cohere` / `mlx`), write a resumable queue CSV, then re-transcribe (or promote an archived Cohere version) with progress tracked in that CSV.
+
+```bash
+## Discover + re-transcribe (reads Audio Recording Manager QSettings watch folders)
+uv run --extra gui python scripts/reprocess_non_cohere.py
+
+## Discover only → filelists/reprocess_non_cohere_queue.csv
+uv run --extra gui python scripts/reprocess_non_cohere.py --discover-only
+
+## Resume / run from an existing queue (no PyQt / GUI extra required)
+uv run python scripts/reprocess_non_cohere.py --from-queue \
+  --queue filelists/reprocess_non_cohere_queue.csv
+
+## Use a portable *.arm.config instead of GUI prefs
+uv run python scripts/reprocess_non_cohere.py --config path/to/sources.arm.config
+```
+
+Useful flags: `--queue PATH`, `--force-all` (retry done rows too), `--backend` / `--model` / `--transcript-mode` (defaults match the GUI Cohere/MLX platform defaults).
+
 ## Multi-directory `.arm.config`
 
 `.arm` means **Audio Recording Manager** (the GUI app), not ARM hardware/CPU. Files named `*.arm.config` are portable JSON source-set configs for that app.
@@ -60,17 +81,21 @@ Index several recordings folders (different formats or the same format) via a po
       "id": "whisper_active",
       "audio_dir": "H:/backups/2026-09-21_iPhone15Pro/WhisperApp/Audio/ACTIVE",
       "format_id": "ios_whisper_app",
+      "default_output_dir": "transcriptions",
       "enabled": true
     },
     {
       "id": "pholog_raw",
       "audio_dir": "E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/raw_audio",
       "format_id": "pholog_raw_audio",
+      "default_output_dir": "transcriptions",
       "enabled": true
     }
   ]
 }
 ```
+
+`default_output_dir` is per-source (relative to `audio_dir`, or absolute). It wins over Settings → Default output dir; Settings is only a fallback when the field is empty. Opening a config / Scan All with `--write-back` infers missing values from existing transcript folders on disk.
 
 ```bash
 ## Scan every enabled source (writes per-source filelist CSVs)
