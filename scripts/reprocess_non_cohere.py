@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Discover non-Cohere active transcripts and re-transcribe them with Cohere.
+"""Discover recordings lacking any Cohere transcript and re-transcribe them.
 
-Scans GUI watch folders / sources (or an ``.arm.config``), writes a resumable
-queue CSV, then promotes archived Cohere versions or re-runs inference.
+Scans GUI watch folders / sources (or an ``.arm.config``). A row is skipped
+when a Cohere-family transcript exists in any candidate transcript folder
+(active or archived); otherwise it is queued. Writes a resumable queue CSV,
+then promotes archived Cohere under the write dir or re-runs inference.
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ from scripts.transcript_outputs import (
     enrich_transcription_params,
     find_version_for_params,
     host_path,
-    list_transcript_artifact_paths,
+    list_transcript_versions,
     load_transcription_params,
     params_fingerprint,
     promote_version_to_active,
@@ -123,34 +125,125 @@ def target_run_params(
     )
 
 
+def _dedupe_existing_dirs(dirs: Sequence[Path]) -> List[Path]:
+    out: List[Path] = []
+    seen: set[str] = set()
+    for raw in dirs:
+        try:
+            p = host_path(raw)
+            if not p.is_dir():
+                continue
+            key = str(p.resolve()).replace("\\", "/").lower()
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p.resolve())
+    ## END for raw in dirs....
+
+    return out
+
+
+def iter_cohere_versions(
+    search_dirs: Sequence[Path],
+    base_name: str,
+) -> List[Tuple[Path, Any]]:
+    """``(output_dir, VersionInfo)`` for every Cohere-like version under *search_dirs*."""
+    hits: List[Tuple[Path, Any]] = []
+    for output_dir in _dedupe_existing_dirs(search_dirs):
+        for ver in list_transcript_versions(output_dir, base_name):
+            backend = str((ver.params or {}).get("backend") or "").strip()
+            if is_cohere_like_backend(backend):
+                hits.append((output_dir, ver))
+            ## END if cohere-like....
+        ## END for ver....
+    ## END for output_dir....
+
+    return hits
+
+
+def candidate_transcript_dirs(
+    *,
+    write_output_dir: Path,
+    audio_dir: Path,
+    format_id: str,
+    filelist_csv: Optional[Path],
+    prefs_output_dir: Optional[Path] = None,
+) -> List[Path]:
+    """All folders to search for an existing Cohere transcript for a source."""
+    dirs: List[Path] = [write_output_dir, audio_dir / "transcriptions"]
+    try:
+        fmt = get_format(canonical_format_id(format_id) or format_id)
+        if fmt.default_output_dir is not None:
+            dirs.append(Path(fmt.default_output_dir))
+        dirs.append(output_dir_for_format(fmt, audio_dir))
+    except KeyError:
+        pass
+    if filelist_csv is not None:
+        dirs.append(csv_derived_output_dir(filelist_csv))
+    if prefs_output_dir is not None and str(prefs_output_dir).strip():
+        dirs.append(Path(prefs_output_dir))
+    return _dedupe_existing_dirs(dirs)
+
+
 def decide_queue_action(
     output_dir: Path,
     base_name: str,
     *,
     target_params: Mapping[str, Any],
+    search_dirs: Optional[Sequence[Path]] = None,
 ) -> Optional[Dict[str, str]]:
     """Return a queue-row action dict, or ``None`` if no reprocess is needed.
 
-    Skips when the active transcript is already Cohere-like.
-    Prefers ``promote`` when a matching target version exists in archives.
+    Searches *search_dirs* (default: just *output_dir*). If any Cohere-family
+    transcript exists in any of those folders (active or archived), skip
+    re-inference — promote when an archived Cohere version lives under the
+    write *output_dir*. Otherwise queue a retranscribe (including never
+    transcribed).
     """
-    artifacts = list_transcript_artifact_paths(output_dir, base_name)
-    if not artifacts:
-        return None
+    dirs = list(search_dirs) if search_dirs is not None else [output_dir]
+    write_dir = host_path(output_dir)
+    try:
+        write_dir = write_dir.resolve()
+    except OSError:
+        pass
 
-    params = load_transcription_params(output_dir, base_name) or {}
+    cohere_hits = iter_cohere_versions(dirs, base_name)
+    params = load_transcription_params(write_dir, base_name) or {}
     backend = str(params.get("backend") or "").strip()
-    if is_cohere_like_backend(backend):
-        return None
-
     old_model = str(params.get("model_name") or "").strip()
     old_hash = str(params.get("params_hash") or "").strip() or (
         params_fingerprint(params) if params else "legacy"
     )
 
-    matching = find_version_for_params(output_dir, base_name, target_params)
+    if cohere_hits:
+        # Free promote: archived Cohere under the write dir → make it active.
+        for hit_dir, ver in cohere_hits:
+            try:
+                same_write = hit_dir.resolve() == write_dir
+            except OSError:
+                same_write = hit_dir == write_dir
+            if same_write and not ver.is_active:
+                return {
+                    "old_backend": backend,
+                    "old_model": old_model,
+                    "old_params_hash": old_hash,
+                    "action": ACTION_PROMOTE,
+                    "promote_hash": ver.params_hash,
+                    "reprocess_status": STATUS_PENDING,
+                    "reprocess_error": "",
+                    "reprocess_started_at": "",
+                    "reprocess_finished_at": "",
+                }
+            ## END if archived cohere in write dir....
+        ## END for hit_dir, ver....
+
+        return None
+    ## END if cohere_hits....
+
+    matching = find_version_for_params(write_dir, base_name, target_params)
     if matching is not None and matching.is_active:
-        # Active already matches target (e.g. backend string empty but hash matches).
         return None
     if matching is not None and not matching.is_active:
         return {
@@ -351,7 +444,7 @@ def discover_non_cohere_rows(
     target_params: Mapping[str, Any],
     prefs_output_dir: Optional[Path] = None,
 ) -> List[Dict[str, str]]:
-    """Scan watch specs and return queue rows for non-Cohere active transcripts."""
+    """Scan watch specs; queue rows with no Cohere transcript in any candidate folder."""
     found: List[Dict[str, str]] = []
     seen_keys: set[str] = set()
 
@@ -384,6 +477,13 @@ def discover_non_cohere_rows(
             prefs_output_dir=prefs_output_dir,
             source_default_output_dir=str(spec.get("default_output_dir") or ""),
         )
+        search_dirs = candidate_transcript_dirs(
+            write_output_dir=output_dir,
+            audio_dir=audio_dir,
+            format_id=format_id,
+            filelist_csv=filelist,
+            prefs_output_dir=prefs_output_dir,
+        )
 
         for item in inventory:
             full_path = str(item.get("full_path") or "").strip()
@@ -397,7 +497,10 @@ def discover_non_cohere_rows(
             seen_keys.add(key)
 
             action = decide_queue_action(
-                output_dir, base_name, target_params=target_params
+                output_dir,
+                base_name,
+                target_params=target_params,
+                search_dirs=search_dirs,
             )
             if action is None:
                 continue

@@ -45,11 +45,53 @@ class TestCohereLike(unittest.TestCase):
 
 
 class TestDecideQueueAction(unittest.TestCase):
-    def test_no_artifacts_returns_none(self):
+    def test_no_artifacts_queues_retranscribe(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = target_run_params(backend="cohere", model_name="cohere-transcribe-2")
+            action = decide_queue_action(Path(tmp), "missing", target_params=target)
+            self.assertIsNotNone(action)
+            assert action is not None
+            self.assertEqual(action["action"], ACTION_RETRANSCRIBE)
+
+    def test_cohere_in_other_folder_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_dir = root / "write"
+            other = root / "other"
+            write_dir.mkdir()
+            other.mkdir()
+            _touch_transcript(write_dir, "session")
+            write_params_sidecar(
+                write_dir,
+                "session",
+                enrich_transcription_params(
+                    {
+                        "backend": "crisperwhisper",
+                        "model_name": "turbo",
+                        "crisper_mode": "verbatim",
+                    }
+                ),
+            )
+            _touch_transcript(other, "session")
+            write_params_sidecar(
+                other,
+                "session",
+                enrich_transcription_params(
+                    {
+                        "backend": "cohere",
+                        "model_name": "cohere-transcribe-2",
+                        "cohere_transcript_mode": "verbatim",
+                    }
+                ),
+            )
+            target = target_run_params(backend="cohere", model_name="cohere-transcribe-2")
             self.assertIsNone(
-                decide_queue_action(Path(tmp), "missing", target_params=target)
+                decide_queue_action(
+                    write_dir,
+                    "session",
+                    target_params=target,
+                    search_dirs=[write_dir, other],
+                )
             )
 
     def test_active_cohere_skipped(self):
