@@ -12,8 +12,12 @@ from whisper_timestamped.app_config import (
     app_config_from_sources,
     collapse_duplicate_csv_sources,
     default_csv_path_for_source,
+    fill_missing_output_dirs,
+    infer_default_output_dir,
     load_app_config,
+    resolve_source_output_dir,
     save_app_config,
+    serialize_output_dir_for_source,
     source_id_from_audio_dir,
     sources_from_legacy_loaded_csvs,
     sources_to_loaded_csv_entries,
@@ -298,6 +302,7 @@ class TestWatchSync(unittest.TestCase):
                 audio_dir=r"H:\backups\WhisperApp\Audio\ACTIVE",
                 format_id="ios_whisper_app",
                 enabled=True,
+                default_output_dir="transcriptions",
             ),
             "b": SourceSpec(
                 id="b",
@@ -310,6 +315,136 @@ class TestWatchSync(unittest.TestCase):
         self.assertEqual(len(folders), 1)
         self.assertEqual(folders[0]["format_id"], "ios_whisper_app")
         self.assertIn("ACTIVE", folders[0]["path"])
+        self.assertEqual(folders[0]["default_output_dir"], "transcriptions")
+
+
+class TestDefaultOutputDir(unittest.TestCase):
+    def test_round_trip_default_output_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "raw_audio"
+            audio.mkdir()
+            cfg_path = root / "sources.arm.config"
+            sources = {}
+            upsert_source(
+                sources,
+                audio_dir=audio,
+                format_id="pholog_raw_audio",
+                source_id="pholog",
+                default_output_dir="transcriptions",
+            )
+            save_app_config(
+                cfg_path,
+                app_config_from_sources(sources, name="test"),
+            )
+            loaded = load_app_config(cfg_path)
+        self.assertEqual(
+            loaded.sources["pholog"].default_output_dir, "transcriptions"
+        )
+
+    def test_resolve_relative_against_audio_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "raw"
+            audio.mkdir()
+            spec = SourceSpec(
+                id="s",
+                audio_dir=str(audio),
+                format_id="pholog_raw_audio",
+                default_output_dir="transcriptions",
+            )
+            resolved = resolve_source_output_dir(spec)
+            self.assertEqual(resolved, audio / "transcriptions")
+
+    def test_resolve_absolute(self):
+        spec = SourceSpec(
+            id="s",
+            audio_dir=r"E:\audio",
+            format_id="ios_whisper_app",
+            default_output_dir=r"D:\transcripts",
+        )
+        resolved = resolve_source_output_dir(spec)
+        self.assertEqual(resolved, Path(r"D:\transcripts"))
+
+    def test_infer_prefers_audio_transcriptions_with_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "raw_audio"
+            out = audio / "transcriptions"
+            out.mkdir(parents=True)
+            (out / "session.words.json").write_text("{}", encoding="utf-8")
+            (out / "session.params.json").write_text("{}", encoding="utf-8")
+            spec = SourceSpec(
+                id="s",
+                audio_dir=str(audio),
+                format_id="pholog_raw_audio",
+            )
+            inferred = infer_default_output_dir(spec)
+            self.assertEqual(inferred, "transcriptions")
+            self.assertEqual(
+                serialize_output_dir_for_source(audio, out.resolve()),
+                "transcriptions",
+            )
+
+    def test_infer_from_filelist_transcript_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "Audio" / "ACTIVE"
+            audio.mkdir(parents=True)
+            elsewhere = root / "elsewhere_transcriptions"
+            elsewhere.mkdir()
+            (elsewhere / "clip.words.json").write_text("{}", encoding="utf-8")
+            filelists = root / "filelists"
+            filelists.mkdir()
+            csv_path = filelists / "list.csv"
+            csv_path.write_text(
+                "name,full_path,transcript_json\n"
+                f"clip.m4a,{audio / 'clip.m4a'},{elsewhere / 'clip.words.json'}\n",
+                encoding="utf-8",
+            )
+            spec = SourceSpec(
+                id="s",
+                audio_dir=str(audio),
+                format_id="ios_whisper_app",
+                csv_path=str(csv_path),
+            )
+            inferred = infer_default_output_dir(spec)
+            self.assertTrue(
+                Path(inferred).is_absolute() or inferred == str(elsewhere.resolve())
+            )
+            # Absolute path outside audio_dir.
+            self.assertEqual(
+                Path(inferred).resolve(), elsewhere.resolve()
+            )
+
+    def test_fill_missing_output_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "raw"
+            (audio / "transcriptions").mkdir(parents=True)
+            (
+                audio / "transcriptions" / "a.txt"
+            ).write_text("hi", encoding="utf-8")
+            sources = {
+                "s": SourceSpec(
+                    id="s",
+                    audio_dir=str(audio),
+                    format_id="pholog_raw_audio",
+                )
+            }
+            n = fill_missing_output_dirs(sources)
+            self.assertEqual(n, 1)
+            self.assertEqual(sources["s"].default_output_dir, "transcriptions")
+            # Second call leaves filled value alone.
+            self.assertEqual(fill_missing_output_dirs(sources), 0)
+
+    def test_infer_fallback_transcriptions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "empty_audio"
+            audio.mkdir()
+            spec = SourceSpec(
+                id="s",
+                audio_dir=str(audio),
+                format_id="pholog_raw_audio",
+            )
+            self.assertEqual(infer_default_output_dir(spec), "transcriptions")
 
 
 class TestValidate(unittest.TestCase):

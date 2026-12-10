@@ -295,12 +295,19 @@ def dedupe_filelist_rows(
     return pd.concat([nonempty, empty], ignore_index=True)
 
 
-def load_format_csv(csv_path: Path, format_id: str) -> pd.DataFrame:
+def load_format_csv(
+    csv_path: Path,
+    format_id: str,
+    *,
+    source_id: str = "",
+) -> pd.DataFrame:
     """Load a single format's filelist CSV, adding metadata columns."""
     df = pd.read_csv(csv_path)
     df = dedupe_filelist_rows(df)
     df["format_id"] = format_id
     df["source_csv"] = str(csv_path)
+    if source_id:
+        df["source_id"] = str(source_id)
     return df
 
 
@@ -331,8 +338,9 @@ def merge_source_csvs(entries: Iterable[tuple]) -> pd.DataFrame:
     frames: List[pd.DataFrame] = []
     seen_paths: set[str] = set()
     for entry in entries:
+        source_id = ""
         if len(entry) == 3:
-            _source_id, format_id, csv_path = entry
+            source_id, format_id, csv_path = entry
         elif len(entry) == 2:
             format_id, csv_path = entry
         else:
@@ -349,7 +357,9 @@ def merge_source_csvs(entries: Iterable[tuple]) -> pd.DataFrame:
         ## END if missing or duplicate path....
 
         seen_paths.add(key)
-        frames.append(load_format_csv(path, str(format_id)))
+        frames.append(
+            load_format_csv(path, str(format_id), source_id=str(source_id or ""))
+        )
     ## END for entry in entries....
 
     if not frames:

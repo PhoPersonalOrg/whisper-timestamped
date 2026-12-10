@@ -65,8 +65,13 @@ class DiscoverTranscriptsWorker(QThread):
                 df_index = int(job.get("df_index", -1))
                 if df_index < 0:
                     continue
+                extra_dirs = []
+                source_out = str(job.get("source_output_dir") or "").strip()
+                if source_out:
+                    extra_dirs.append(Path(source_out))
                 updates = discover_row_transcript_updates(
                     job,
+                    extra_dirs=extra_dirs or None,
                     format_output_dir=self._format_output_dir(str(job.get("format_id") or "")),
                     prefs_output_dir=self.prefs_output_dir,
                 )

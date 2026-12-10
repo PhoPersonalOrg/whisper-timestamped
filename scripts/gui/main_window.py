@@ -97,8 +97,10 @@ from whisper_timestamped.app_config import (
     collapse_duplicate_csv_sources,
     default_csv_path_for_source,
     ensure_unique_source_id,
+    fill_missing_output_dirs,
     find_source_id_by_audio_dir,
     load_app_config,
+    resolve_source_output_dir,
     save_app_config,
     sources_to_loaded_csv_entries,
     sources_to_watch_folders,
@@ -608,6 +610,10 @@ class MainWindow(QMainWindow):
             if isinstance(sources, dict)
             else {}
         )
+        fill_missing_output_dirs(
+            self._sources,
+            prefs_output_dir=self._prefs.get("transcribe_output_dir") or None,
+        )
         self._prefs["sources"] = dict(self._sources)
         last = str(self._prefs.get("config_last_path") or "").strip()
         self._config_path = Path(last) if last else None
@@ -965,21 +971,50 @@ class MainWindow(QMainWindow):
         saved = str(self._prefs.get("transcribe_output_dir", "") or "").strip()
         return Path(saved) if saved else None
 
+    def _source_for_row(self, row: pd.Series) -> Optional[SourceSpec]:
+        """Best-effort SourceSpec lookup for a table row."""
+        sid = str(row.get("source_id") or "").strip()
+        if sid and sid in self._sources:
+            return self._sources[sid]
+        source_csv = str(row.get("source_csv") or "").strip()
+        if source_csv:
+            for spec in self._sources.values():
+                if (spec.csv_path or "").strip() and Path(spec.csv_path) == Path(
+                    source_csv
+                ):
+                    return spec
+                ## END if csv matches....
+            ## END for spec....
+        ## END if source_csv....
+
+        full_path = str(row.get("full_path") or "").strip()
+        format_id = str(row.get("format_id") or "").strip()
+        if full_path:
+            watch_root = self._watch_root_for(format_id, Path(full_path))
+            found = find_source_id_by_audio_dir(self._sources, watch_root)
+            if found and found in self._sources:
+                return self._sources[found]
+        return None
+
     def _default_output_dir_for_selection(self, selected_df: pd.DataFrame) -> Path:
         """
         Resolve transcription output dir for a manual/auto batch.
 
-        Preference order matches Settings: prefs override CSV/format defaults.
+        Precedence: source default_output_dir, Settings fallback, CSV/format.
         """
+        if not selected_df.empty:
+            return self._output_dir_for_row(selected_df.iloc[0])
         prefs = self._prefs_output_dir()
         if prefs is not None:
             return prefs
-        first_csv = selected_df.iloc[0].get("source_csv", "")
-        if pd.notna(first_csv) and str(first_csv).strip():
-            return csv_derived_output_dir(Path(str(first_csv).strip()))
         return Path("transcriptions")
 
     def _output_dir_for_row(self, row: pd.Series) -> Path:
+        spec = self._source_for_row(row)
+        if spec is not None:
+            resolved = resolve_source_output_dir(spec)
+            if resolved is not None:
+                return resolved
         prefs = self._prefs_output_dir()
         if prefs is not None:
             return prefs
@@ -1367,6 +1402,12 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Replace the active source set and refresh the table."""
         self._sources = dict(sources)
+        filled = fill_missing_output_dirs(
+            self._sources,
+            prefs_output_dir=self._prefs.get("transcribe_output_dir") or None,
+        )
+        if filled:
+            self._config_dirty = True
         self._config_path = config_path
         self._config_name = name or (
             config_path.stem if config_path is not None else ""
@@ -1377,7 +1418,8 @@ class MainWindow(QMainWindow):
         if sync_watch:
             self._prefs["watch_folders"] = sources_to_watch_folders(self._sources)
             self._restart_folder_watch()
-        self._config_dirty = False
+        if not filled:
+            self._config_dirty = False
         self._save_prefs()
         self._update_window_title()
         self._reload_merged_data()
@@ -1387,6 +1429,8 @@ class MainWindow(QMainWindow):
             if s.csv_path and Path(s.csv_path).is_file()
         )
         msg = f"Loaded config with {len(self._sources)} source(s), {n_csv} CSV(s)"
+        if filled:
+            msg += f", inferred {filled} output dir(s)"
         if warnings:
             msg += f" — {len(warnings)} warning(s)"
             self._status_label.setText(msg)
@@ -1514,11 +1558,16 @@ class MainWindow(QMainWindow):
             self._sources,
             config_name=self._config_name,
             timezone=self._prefs.get("scan_timezone") or DEFAULT_TIMEZONE,
+            prefs_output_dir=str(self._prefs.get("transcribe_output_dir") or ""),
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self._sources = dlg.sources()
+        fill_missing_output_dirs(
+            self._sources,
+            prefs_output_dir=self._prefs.get("transcribe_output_dir") or None,
+        )
         self._config_name = dlg.config_name()
         self._prefs["scan_timezone"] = dlg.timezone()
         self._prefs["watch_folders"] = sources_to_watch_folders(self._sources)
@@ -1611,7 +1660,13 @@ class MainWindow(QMainWindow):
         df = self._model.get_dataframe()
         if df.empty:
             return []
-        cols = ["name", "full_path", "format_id", "source_csv"] + transcript_status_columns()
+        cols = [
+            "name",
+            "full_path",
+            "format_id",
+            "source_csv",
+            "source_id",
+        ] + transcript_status_columns()
         jobs: List[dict] = []
         for idx, row in df.iterrows():
             job: dict = {"df_index": int(idx)}
@@ -1624,6 +1679,10 @@ class MainWindow(QMainWindow):
                 ## END if pd.isna(val)....
             ## END for col in cols....
 
+            try:
+                job["source_output_dir"] = str(self._output_dir_for_row(row))
+            except Exception:
+                job["source_output_dir"] = ""
             jobs.append(job)
         ## END for idx, row in df.iterrows()....
 

@@ -15,6 +15,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from whisper_timestamped.app_config import (
+    fill_missing_output_dirs,
     load_app_config,
     save_app_config,
     scan_source_to_csv,
@@ -52,6 +53,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    filled = fill_missing_output_dirs(cfg.sources)
+    if filled:
+        print(f"Inferred default_output_dir for {filled} source(s)")
+
     warnings = validate_sources(cfg.sources)
     for w in warnings:
         print(f"warning: {w}", file=sys.stderr)
@@ -68,8 +73,12 @@ def main(argv: list[str] | None = None) -> int:
         for spec in enabled:
             print(
                 f"  - {spec.id}: format={spec.format_id} "
-                f"dir={spec.audio_dir or '(none)'} csv={spec.csv_path or '(auto)'}"
+                f"dir={spec.audio_dir or '(none)'} csv={spec.csv_path or '(auto)'} "
+                f"out={spec.default_output_dir or '(none)'}"
             )
+        if args.write_back and filled:
+            save_app_config(args.config, cfg)
+            print(f"Updated {args.config} (output dirs only)")
         return 0
 
     failures = 0
@@ -80,11 +89,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Scanning {spec.id} ({spec.format_id}) → {spec.audio_dir}")
         try:
             csv_path = scan_source_to_csv(spec, default_tz=cfg.timezone)
+            spec.csv_path = str(csv_path)
         except Exception as exc:
             print(f"  FAILED: {exc}", file=sys.stderr)
             failures += 1
             continue
         print(f"  wrote {csv_path}")
+        if not (spec.default_output_dir or "").strip():
+            fill_missing_output_dirs({spec.id: spec})
     ## END for spec in enabled....
 
     if args.write_back:

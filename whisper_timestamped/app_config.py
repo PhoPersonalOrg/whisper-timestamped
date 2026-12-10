@@ -9,12 +9,14 @@ timezone + optional filelist CSV). GUI and CLI both load/save via this module.
 
 from __future__ import annotations
 
+import csv
 import json
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from whisper_timestamped.path_keys import normalize_path_key
 from whisper_timestamped.recording_formats.registry import (
@@ -22,6 +24,9 @@ from whisper_timestamped.recording_formats.registry import (
     canonical_format_id,
     get_format,
 )
+
+# Transcript artifacts used when inferring an existing output directory.
+_INFER_ARTIFACT_SUFFIXES = (".params.json", ".words.json", ".txt")
 
 APP_CONFIG_VERSION = 1
 DEFAULT_TIMEZONE = "America/Los_Angeles"
@@ -41,6 +46,8 @@ class SourceSpec:
     timezone: str = ""
     csv_path: str = ""
     enabled: bool = True
+    # Relative to audio_dir (e.g. "transcriptions") or absolute.
+    default_output_dir: str = ""
 
     def resolved_timezone(self, default_tz: str = DEFAULT_TIMEZONE) -> str:
         tz = (self.timezone or "").strip()
@@ -160,6 +167,9 @@ def parse_source_dict(
     )
     tz = str(raw.get("timezone") or "").strip()
     csv_path = str(raw.get("csv_path") or "").strip()
+    default_output_dir = str(
+        raw.get("default_output_dir") or raw.get("output_dir") or ""
+    ).strip()
     enabled = raw.get("enabled", True)
     if isinstance(enabled, str):
         enabled = enabled.strip().lower() not in ("0", "false", "no")
@@ -170,6 +180,7 @@ def parse_source_dict(
         timezone=tz,
         csv_path=csv_path,
         enabled=bool(enabled),
+        default_output_dir=default_output_dir,
     )
 
 
@@ -361,6 +372,8 @@ def sources_to_watch_folders(
                 "path": audio,
                 "enabled": True,
                 "recursive": recursive,
+                "default_output_dir": (spec.default_output_dir or "").strip(),
+                "csv_path": (spec.csv_path or "").strip(),
             }
         )
     ## END for spec in sources.values()....
@@ -391,9 +404,11 @@ def upsert_source(
     csv_path: str | Path = "",
     enabled: bool = True,
     source_id: Optional[str] = None,
+    default_output_dir: str | Path = "",
 ) -> SourceSpec:
     """Insert or update a source keyed by audio_dir (or explicit id)."""
     audio_str = str(audio_dir or "").strip()
+    out_str = str(default_output_dir or "").strip()
     existing_id = source_id or find_source_id_by_audio_dir(sources, audio_str)
     if existing_id and existing_id in sources:
         prev = sources[existing_id]
@@ -404,6 +419,8 @@ def upsert_source(
             prev.timezone = timezone
         if csv_path:
             prev.csv_path = str(csv_path)
+        if out_str:
+            prev.default_output_dir = out_str
         prev.enabled = enabled
         return prev
     ## END if existing_id....
@@ -419,9 +436,310 @@ def upsert_source(
         timezone=timezone or "",
         csv_path=str(csv_path) if csv_path else "",
         enabled=enabled,
+        default_output_dir=out_str,
     )
     sources[sid] = spec
     return spec
+
+
+def _path_is_absolute(path_text: str) -> bool:
+    text = (path_text or "").strip()
+    if not text:
+        return False
+    p = Path(text)
+    if p.is_absolute():
+        return True
+    # Windows drive path that Path may not treat as absolute on POSIX.
+    return bool(re.match(r"^[A-Za-z]:[\\/]", text))
+
+
+def resolve_source_output_dir(spec: SourceSpec) -> Optional[Path]:
+    """Expand ``default_output_dir`` (relative to ``audio_dir`` or absolute).
+
+    Returns ``None`` when the field is empty.
+    """
+    raw = (spec.default_output_dir or "").strip()
+    if not raw:
+        return None
+    if _path_is_absolute(raw):
+        return Path(raw)
+    audio = (spec.audio_dir or "").strip()
+    if not audio:
+        return Path(raw)
+    return Path(audio) / raw
+
+
+def _count_transcript_artifacts(directory: Path) -> int:
+    """Count top-level transcript-like files in *directory*."""
+    if not directory.is_dir():
+        return 0
+    count = 0
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return 0
+    for path in entries:
+        if not path.is_file():
+            continue
+        name = path.name
+        lower = name.lower()
+        if lower.endswith(".params.json") or lower.endswith(".words.json"):
+            count += 1
+            continue
+        if lower.endswith(".txt") and not lower.endswith(".words.txt"):
+            count += 1
+        ## END if artifact suffix....
+    ## END for path in entries....
+
+    return count
+
+
+def _basenames_for_source(spec: SourceSpec, limit: int = 200) -> List[str]:
+    """Recording basenames from filelist ``full_path`` / ``name``, if available."""
+    csv_path = spec.csv_file()
+    if csv_path is None or not csv_path.is_file():
+        return []
+    names: List[str] = []
+    try:
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                if len(names) >= limit:
+                    break
+                name = str(row.get("name") or "").strip()
+                if name:
+                    names.append(Path(name).stem)
+                    continue
+                full = str(row.get("full_path") or "").strip()
+                if full:
+                    names.append(Path(full).stem)
+                ## END if full....
+            ## END for row....
+    except OSError:
+        return []
+    return names
+
+
+def _count_matching_basenames(directory: Path, basenames: Iterable[str]) -> int:
+    if not directory.is_dir():
+        return 0
+    wanted = {b for b in basenames if b}
+    if not wanted:
+        return _count_transcript_artifacts(directory)
+    hits = 0
+    for base in wanted:
+        for suffix in _INFER_ARTIFACT_SUFFIXES:
+            if (directory / f"{base}{suffix}").is_file():
+                hits += 1
+                break
+            ## END if artifact for base....
+        ## END for suffix....
+    ## END for base in wanted....
+
+    return hits
+
+
+def _filelist_transcript_parents(csv_path: Path) -> Counter:
+    """Count parent dirs of non-empty ``transcript_*`` path cells in a filelist."""
+    counts: Counter = Counter()
+    if not csv_path.is_file():
+        return counts
+    try:
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fields = reader.fieldnames or []
+            # Path-like transcript columns (exclude backend/model meta).
+            path_cols = [
+                c
+                for c in fields
+                if c.startswith("transcript_")
+                and c
+                not in (
+                    "transcript_backend",
+                    "transcript_model",
+                    "transcript_crisper_mode",
+                )
+            ]
+            for row in reader:
+                for col in path_cols:
+                    raw = str(row.get(col) or "").strip()
+                    if not raw:
+                        continue
+                    parent = Path(raw).parent
+                    if str(parent) not in (".", ""):
+                        counts[str(parent)] += 1
+                    ## END if parent usable....
+                ## END for col in path_cols....
+            ## END for row....
+    except OSError:
+        return counts
+    return counts
+
+
+def _csv_derived_transcriptions_dir(csv_path: Path) -> Path:
+    """Sibling ``transcriptions/`` for a filelist CSV (mirrors transcript_outputs)."""
+    if csv_path.parent.name.lower() == "filelists":
+        return csv_path.parent.parent / "transcriptions"
+    return csv_path.parent / "transcriptions"
+
+
+def serialize_output_dir_for_source(audio_dir: str | Path, output_dir: Path) -> str:
+    """Store relative to *audio_dir* when possible; otherwise absolute."""
+    audio_text = str(audio_dir or "").strip()
+    try:
+        out_res = output_dir.expanduser().resolve()
+    except OSError:
+        out_res = Path(output_dir)
+    if not audio_text:
+        return str(out_res)
+    try:
+        audio_res = Path(audio_text).expanduser().resolve()
+        rel = out_res.relative_to(audio_res)
+        text = rel.as_posix()
+        return text if text else "."
+    except (ValueError, OSError):
+        return str(out_res)
+
+
+def infer_default_output_dir(
+    spec: SourceSpec,
+    *,
+    prefs_output_dir: Optional[str | Path] = None,
+) -> str:
+    """Infer a portable ``default_output_dir`` string from disk / prior outputs.
+
+    Returns a relative path when under ``audio_dir``, else absolute. Falls back
+    to ``\"transcriptions\"`` when nothing is found.
+    """
+    audio = Path(spec.audio_dir) if (spec.audio_dir or "").strip() else None
+    audio_res: Optional[Path] = None
+    if audio is not None:
+        try:
+            audio_res = audio.expanduser().resolve()
+        except OSError:
+            audio_res = audio
+    basenames = _basenames_for_source(spec)
+    # (under_audio 1/0, hits, priority lower=better, path)
+    candidates: List[Tuple[int, int, int, Path]] = []
+    seen: set[str] = set()
+
+    def _under_audio(resolved: Path) -> int:
+        if audio_res is None:
+            return 0
+        try:
+            resolved.relative_to(audio_res)
+            return 1
+        except ValueError:
+            return 0
+
+    def _add_candidate(
+        path: Optional[Path],
+        priority: int,
+        *,
+        require_hits: bool = True,
+        hit_boost: int = 0,
+    ) -> None:
+        if path is None:
+            return
+        try:
+            resolved = path.expanduser()
+            if resolved.exists():
+                resolved = resolved.resolve()
+            else:
+                return
+        except OSError:
+            return
+        if not resolved.is_dir():
+            return
+        key = str(resolved).replace("\\", "/").lower()
+        if key in seen:
+            return
+        hits = (
+            _count_matching_basenames(resolved, basenames)
+            if basenames
+            else _count_transcript_artifacts(resolved)
+        )
+        hits = max(hits, hit_boost)
+        if require_hits and hits <= 0:
+            return
+        seen.add(key)
+        candidates.append((_under_audio(resolved), hits, priority, resolved))
+
+    if audio is not None:
+        _add_candidate(audio / "transcriptions", priority=0)
+
+    csv_path = spec.csv_file()
+    if csv_path is not None and csv_path.is_file():
+        parents = _filelist_transcript_parents(csv_path)
+        for parent_str, count in parents.most_common(8):
+            _add_candidate(Path(parent_str), priority=1, hit_boost=count)
+        ## END for parent_str, count....
+
+        _add_candidate(_csv_derived_transcriptions_dir(csv_path), priority=2)
+    ## END if csv_path....
+
+    try:
+        fmt = get_format(canonical_format_id(spec.format_id) or spec.format_id)
+        if fmt.default_output_dir is not None:
+            fmt_out = Path(fmt.default_output_dir)
+            # Foreign format defaults (other machines' absolute roots) only count
+            # when they contain transcripts for this source's basenames.
+            if audio_res is not None and not basenames:
+                try:
+                    fmt_out.expanduser().resolve().relative_to(audio_res)
+                except (ValueError, OSError):
+                    fmt_out = None  # skip unrelated absolute format default
+            if fmt_out is not None:
+                _add_candidate(
+                    fmt_out,
+                    priority=3,
+                    require_hits=bool(basenames) or audio_res is None,
+                )
+    except KeyError:
+        pass
+
+    prefs_text = str(prefs_output_dir or "").strip()
+    if prefs_text:
+        # Prefs only as inference evidence when matching this source's files.
+        _add_candidate(
+            Path(prefs_text),
+            priority=4,
+            require_hits=True,
+        )
+
+    if candidates:
+        # Prefer under this source's audio_dir, then more hits, then priority.
+        candidates.sort(key=lambda t: (-t[0], -t[1], t[2], str(t[3]).lower()))
+        winner = candidates[0][3]
+        if audio is not None:
+            return serialize_output_dir_for_source(audio, winner)
+        return str(winner)
+
+    return "transcriptions"
+
+
+def fill_missing_output_dirs(
+    sources: Mapping[str, SourceSpec],
+    *,
+    prefs_output_dir: Optional[str | Path] = None,
+    overwrite: bool = False,
+) -> int:
+    """Infer and set ``default_output_dir`` on sources that lack one.
+
+    Returns the number of sources updated.
+    """
+    updated = 0
+    for spec in sources.values():
+        if (spec.default_output_dir or "").strip() and not overwrite:
+            continue
+        inferred = infer_default_output_dir(spec, prefs_output_dir=prefs_output_dir)
+        if inferred != (spec.default_output_dir or "").strip():
+            spec.default_output_dir = inferred
+            updated += 1
+        ## END if inferred changed....
+    ## END for spec in sources.values()....
+
+    return updated
 
 
 def load_app_config(path: Path | str) -> AppConfig:

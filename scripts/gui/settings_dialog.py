@@ -238,10 +238,10 @@ class SettingsDialog(QDialog):
         form.addRow("Default output dir:", dir_row)
 
         hint = QLabel(
-            "Overrides format/CSV defaults for auto-transcribe and Transcribe "
-            "(Alt-click still lets you change it per run). Use an absolute "
-            "path on this machine — Windows drive letters like H:/ are not "
-            "valid on macOS."
+            "Fallback when a source has no default_output_dir in the "
+            ".arm.config (per-source output wins). Alt-click still lets you "
+            "change it per run. Use an absolute path on this machine — "
+            "Windows drive letters like H:/ are not valid on macOS."
         )
         hint.setWordWrap(True)
         form.addRow(hint)
