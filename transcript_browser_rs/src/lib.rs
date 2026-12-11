@@ -1,4 +1,5 @@
 pub mod app;
+pub mod archive;
 pub mod discovery;
 pub mod index_cache;
 pub mod model;

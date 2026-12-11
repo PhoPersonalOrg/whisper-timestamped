@@ -13,6 +13,7 @@ use lru::LruCache;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::archive::{self, ArchiveInfo, ArchiveReader, ExportOptions, RecordKey};
 use crate::discovery::{self, ScanRoot};
 use crate::index_cache;
 use crate::model::{ArtifactKind, RecordSummary, Transcript, Ts};
@@ -30,6 +31,8 @@ pub struct LaunchOptions {
     pub include_archived: bool,
     /// Select the first transcript whose name contains this text once scanned.
     pub select: Option<String>,
+    /// Open this exported archive instead of scanning folders.
+    pub db: Option<PathBuf>,
 }
 
 pub fn run(opts: LaunchOptions) -> Result<(), String> {
@@ -55,9 +58,19 @@ pub enum DataMode {
     Table,
 }
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default, Debug)]
+pub enum DataSource {
+    #[default]
+    Folders,
+    Archive(PathBuf),
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
+    pub data_source: DataSource,
+    /// Last archive written with "Export archive...".
+    pub export_path: Option<PathBuf>,
     pub config_paths: Vec<PathBuf>,
     pub extra_dirs: Vec<PathBuf>,
     pub use_known_defaults: bool,
@@ -73,6 +86,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            data_source: DataSource::Folders,
+            export_path: None,
             config_paths: Vec::new(),
             extra_dirs: Vec::new(),
             use_known_defaults: true,
@@ -120,6 +135,8 @@ pub struct Loader {
     tx: Sender<LoadMsg>,
     rx: Receiver<LoadMsg>,
     generation: u64,
+    /// When set, transcripts come from this archive instead of the artifacts.
+    archive: Option<ArchiveReader>,
 }
 
 impl Loader {
@@ -132,6 +149,7 @@ impl Loader {
             tx,
             rx,
             generation: 0,
+            archive: None,
         }
     }
 
@@ -175,9 +193,13 @@ impl Loader {
         self.pending.insert(id);
         let a = rec.primary_artifact();
         let (path, kind) = (a.path.clone(), a.kind);
+        let archive = self.archive.clone().map(|r| (r, RecordKey::of(rec)));
         let (tx, generation, ctx) = (self.tx.clone(), self.generation, ctx.clone());
         rayon::spawn(move || {
-            let result = parse::read_segments(&path, kind).map(Transcript::from_segments);
+            let result = match archive {
+                Some((reader, key)) => reader.load_transcript(&key),
+                None => parse::read_segments(&path, kind).map(Transcript::from_segments),
+            };
             let _ = tx.send(LoadMsg {
                 generation,
                 id,
@@ -211,10 +233,18 @@ pub struct SearchState {
     applied_text: String,
     applied_full: bool,
     results: Option<HashSet<RecordId>>,
+    /// Offset (s) of the first full-text hit per record (archive mode).
+    hit_offsets: HashMap<RecordId, f64>,
     running: bool,
     generation: u64,
-    tx: Sender<(u64, HashSet<RecordId>)>,
-    rx: Receiver<(u64, HashSet<RecordId>)>,
+    tx: Sender<SearchMsg>,
+    rx: Receiver<SearchMsg>,
+}
+
+struct SearchMsg {
+    generation: u64,
+    hits: HashSet<RecordId>,
+    offsets: HashMap<RecordId, f64>,
 }
 
 impl SearchState {
@@ -226,6 +256,7 @@ impl SearchState {
             applied_text: String::new(),
             applied_full: false,
             results: None,
+            hit_offsets: HashMap::new(),
             running: false,
             generation: 0,
             tx,
@@ -267,6 +298,12 @@ pub struct TimelineState {
     pub view_height: f32,
 }
 
+struct ExportJob {
+    path: PathBuf,
+    progress: Arc<(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>,
+    rx: Receiver<Result<archive::ExportStats, String>>,
+}
+
 pub struct BrowserApp {
     pub settings: Settings,
     pub store: Store,
@@ -280,6 +317,13 @@ pub struct BrowserApp {
     show_sources: bool,
     no_cache_once: bool,
     select_on_load: Option<String>,
+    archive_info: Option<ArchiveInfo>,
+    export_job: Option<ExportJob>,
+    export_status: Option<String>,
+    /// `--db` is a per-launch override; while it is active the previously
+    /// saved data source is what gets persisted.
+    saved_source: DataSource,
+    launch_source: Option<DataSource>,
 }
 
 impl BrowserApp {
@@ -341,6 +385,13 @@ impl BrowserApp {
         if opts.include_archived {
             settings.include_archived = true;
         }
+        let saved_source = settings.data_source.clone();
+        let launch_source = opts
+            .db
+            .map(|db| DataSource::Archive(std::path::absolute(&db).unwrap_or(db)));
+        if let Some(s) = &launch_source {
+            settings.data_source = s.clone();
+        }
 
         cc.egui_ctx.all_styles_mut(|s| {
             s.interaction.selectable_labels = false;
@@ -379,6 +430,11 @@ impl BrowserApp {
             show_sources: false,
             no_cache_once: opts.no_cache,
             select_on_load: opts.select.map(|s| s.to_lowercase()),
+            archive_info: None,
+            export_job: None,
+            export_status: None,
+            saved_source,
+            launch_source,
         };
         app.start_scan(&cc.egui_ctx);
         app
@@ -426,7 +482,15 @@ impl BrowserApp {
         self.sel = Selection::default();
         self.conv_layout = None;
         self.search.results = None;
+        self.search.hit_offsets.clear();
         self.search.applied_full = false;
+        self.archive_info = None;
+
+        if let DataSource::Archive(path) = self.settings.data_source.clone() {
+            self.start_archive_load(path, ctx);
+            return;
+        }
+        self.loader.archive = None;
 
         let (roots, warnings) = self.roots();
         self.warnings.retain(|w| !w.starts_with("Folder not found"));
@@ -445,6 +509,110 @@ impl BrowserApp {
             self.scan.cancel.clone(),
             Arc::new(move || wake_ctx.request_repaint()),
         );
+    }
+
+    fn start_archive_load(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let reader = ArchiveReader::new(path);
+        self.loader.archive = Some(reader.clone());
+        self.warnings.retain(|w| !w.starts_with("Archive:"));
+        match reader.info() {
+            Ok(info) => self.archive_info = Some(info),
+            Err(e) => self.warnings.push(format!("Archive: {e}")),
+        }
+        self.scan.phase = "loading archive";
+        let (tx, generation, wake) = (self.scan.tx.clone(), self.scan.generation, ctx.clone());
+        std::thread::Builder::new()
+            .name("archive-load".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let mut stats = ScanStats::default();
+                match reader.load_summaries() {
+                    Ok(records) => {
+                        stats.records = records.len();
+                        stats.from_cache = records.len();
+                        let _ = tx.send(ScanMsg::Records {
+                            generation,
+                            records,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ScanMsg::Warning {
+                            generation,
+                            message: format!("Archive: {e}"),
+                        });
+                    }
+                }
+                stats.total_time = t0.elapsed();
+                let _ = tx.send(ScanMsg::Done { generation, stats });
+                wake.request_repaint();
+            })
+            .expect("spawn archive load thread");
+    }
+
+    pub fn is_archive_mode(&self) -> bool {
+        matches!(self.settings.data_source, DataSource::Archive(_))
+    }
+
+    fn open_archive_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Transcript archive", &["sqlite", "db", "sqlite3"])
+            .pick_file()
+        {
+            self.settings.data_source = DataSource::Archive(p);
+            self.start_scan(ctx);
+        }
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Transcript archive", &["sqlite"])
+            .set_file_name("transcripts.sqlite");
+        if let Some(dir) = self.settings.export_path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        self.settings.export_path = Some(path.clone());
+        let records = self.store.records.clone();
+        let progress = Arc::new((
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        let (tx, rx) = unbounded();
+        let (p, target, ctx) = (progress.clone(), path.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("archive-export".into())
+            .spawn(move || {
+                let result = archive::export(&target, &records, &ExportOptions::default(), &|d, t| {
+                    p.0.store(d, Ordering::Relaxed);
+                    p.1.store(t, Ordering::Relaxed);
+                    ctx.request_repaint();
+                });
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })
+            .expect("spawn archive export thread");
+        self.export_status = None;
+        self.export_job = Some(ExportJob { path, progress, rx });
+    }
+
+    fn poll_export(&mut self) {
+        let Some(job) = &self.export_job else {
+            return;
+        };
+        if let Ok(result) = job.rx.try_recv() {
+            self.export_status = Some(match result {
+                Ok(s) => {
+                    for f in s.failed.iter().take(20) {
+                        self.warnings.push(format!("Export: {f}"));
+                    }
+                    format!("Exported to {}: {}", job.path.display(), s.summary())
+                }
+                Err(e) => format!("Export failed: {e}"),
+            });
+            self.export_job = None;
+        }
     }
 
     fn poll_scan(&mut self) {
@@ -545,6 +713,32 @@ impl BrowserApp {
             self.search.generation += 1;
             self.search.running = true;
             let generation = self.search.generation;
+            if let Some(reader) = self.loader.archive.clone() {
+                let keys: HashMap<RecordKey, RecordId> = self
+                    .store
+                    .records
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (RecordKey::of(r), i as RecordId))
+                    .collect();
+                let (tx, ctx) = (self.search.tx.clone(), ctx.clone());
+                rayon::spawn(move || {
+                    let mut msg = SearchMsg {
+                        generation,
+                        hits: HashSet::new(),
+                        offsets: HashMap::new(),
+                    };
+                    for h in reader.search(&text).unwrap_or_default() {
+                        if let Some(&id) = keys.get(&h.key) {
+                            msg.hits.insert(id);
+                            msg.offsets.insert(id, h.offset);
+                        }
+                    }
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                });
+                return;
+            }
             let jobs: Vec<(RecordId, PathBuf, ArtifactKind)> = self
                 .store
                 .records
@@ -564,12 +758,17 @@ impl BrowserApp {
                     .filter(|(_, path, kind)| full_text_contains(path, *kind, &text))
                     .map(|(id, _, _)| *id)
                     .collect();
-                let _ = tx.send((generation, hits));
+                let _ = tx.send(SearchMsg {
+                    generation,
+                    hits,
+                    offsets: HashMap::new(),
+                });
                 ctx.request_repaint();
             });
         } else if !self.search.full_text || text.is_empty() {
             self.search.applied_full = false;
             self.search.results = None;
+            self.search.hit_offsets.clear();
             self.search.running = false;
             self.rederive();
         } else {
@@ -578,10 +777,11 @@ impl BrowserApp {
     }
 
     fn poll_search(&mut self) {
-        while let Ok((generation, hits)) = self.search.rx.try_recv() {
-            if generation == self.search.generation {
+        while let Ok(m) = self.search.rx.try_recv() {
+            if m.generation == self.search.generation {
                 self.search.running = false;
-                self.search.results = Some(hits);
+                self.search.results = Some(m.hits);
+                self.search.hit_offsets = m.offsets;
                 self.search.applied_full = true;
                 self.rederive();
             }
@@ -590,6 +790,11 @@ impl BrowserApp {
 
     pub fn select(&mut self, id: RecordId, offset: Option<f64>, origin: SelectOrigin) {
         let changed = self.sel.record != Some(id);
+        let offset = offset.or(if changed && self.search.applied_full {
+            self.search.hit_offsets.get(&id).copied()
+        } else {
+            None
+        });
         self.sel.record = Some(id);
         self.sel.conv_target = offset.or(if changed { Some(0.0) } else { None });
         if changed {
@@ -659,15 +864,80 @@ impl BrowserApp {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Transcript Browser").strong());
             ui.separator();
-            if ui.button("Sources...").clicked() {
-                self.show_sources = !self.show_sources;
-            }
-            let rescan = ui.add_enabled(!self.scan.running, egui::Button::new("Rescan"));
-            if rescan
-                .on_hover_text("Re-scan folders (unchanged files come from the index cache)")
-                .clicked()
-            {
-                self.start_scan(ui.ctx());
+            if let DataSource::Archive(path) = &self.settings.data_source {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut hover = path.display().to_string();
+                if let Some(info) = &self.archive_info {
+                    hover.push_str(&format!(
+                        "\n{} recordings\nexported {} from {}",
+                        info.recordings,
+                        info.exported_at.as_deref().unwrap_or("?"),
+                        info.exported_by_host.as_deref().unwrap_or("?")
+                    ));
+                }
+                ui.label(RichText::new(format!("Archive: {name}")).strong())
+                    .on_hover_text(hover);
+                if ui
+                    .add_enabled(!self.scan.running, egui::Button::new("Reload"))
+                    .on_hover_text("Re-read the archive file (picks up a newly synced copy)")
+                    .clicked()
+                {
+                    self.start_scan(ui.ctx());
+                }
+                if ui.button("Open archive...").clicked() {
+                    self.open_archive_dialog(ui.ctx());
+                }
+                if ui
+                    .button("Use folders")
+                    .on_hover_text("Go back to scanning the transcript folders")
+                    .clicked()
+                {
+                    self.settings.data_source = DataSource::Folders;
+                    self.start_scan(ui.ctx());
+                }
+            } else {
+                if ui.button("Sources...").clicked() {
+                    self.show_sources = !self.show_sources;
+                }
+                let rescan = ui.add_enabled(!self.scan.running, egui::Button::new("Rescan"));
+                if rescan
+                    .on_hover_text("Re-scan folders (unchanged files come from the index cache)")
+                    .clicked()
+                {
+                    self.start_scan(ui.ctx());
+                }
+                if ui
+                    .button("Open archive...")
+                    .on_hover_text("Browse an exported transcript archive (.sqlite) instead of folders")
+                    .clicked()
+                {
+                    self.open_archive_dialog(ui.ctx());
+                }
+                let can_export = !self.scan.running && self.export_job.is_none() && !self.store.records.is_empty();
+                if ui
+                    .add_enabled(can_export, egui::Button::new("Export archive..."))
+                    .on_hover_text(
+                        "Write every scanned transcript into one SQLite file (put it in a synced \
+                         folder to browse on other computers). Unchanged recordings are skipped.",
+                    )
+                    .clicked()
+                {
+                    self.start_export(ui.ctx());
+                }
+                if let Some(job) = &self.export_job {
+                    ui.spinner();
+                    let (d, t) = (
+                        job.progress.0.load(Ordering::Relaxed),
+                        job.progress.1.load(Ordering::Relaxed),
+                    );
+                    ui.label(format!("exporting {d}/{t}"));
+                } else if let Some(s) = &self.export_status {
+                    let short = if s.starts_with("Export failed") { "export failed" } else { "exported" };
+                    ui.label(RichText::new(short).small()).on_hover_text(s);
+                }
             }
             if self.scan.running && ui.button("Cancel").clicked() {
                 self.scan.cancel.store(true, Ordering::Relaxed);
@@ -686,6 +956,14 @@ impl BrowserApp {
                     pct,
                     self.store.records.len(),
                     self.scan.started.elapsed().as_secs_f32()
+                ));
+            } else if let Some(s) = &self.scan.stats
+                && self.is_archive_mode()
+            {
+                ui.label(format!(
+                    "{} transcripts from archive in {:.2}s",
+                    s.records,
+                    s.total_time.as_secs_f32()
                 ));
             } else if let Some(s) = &self.scan.stats {
                 ui.label(format!(
@@ -910,6 +1188,7 @@ impl eframe::App for BrowserApp {
         let ctx = ui.ctx().clone();
         self.poll_scan();
         self.poll_search();
+        self.poll_export();
         self.loader.poll();
         self.handle_shortcuts(&ctx);
 
@@ -933,7 +1212,7 @@ impl eframe::App for BrowserApp {
         if self.show_sources {
             self.sources_window(&ctx);
         }
-        if self.scan.running {
+        if self.scan.running || self.export_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -941,7 +1220,13 @@ impl eframe::App for BrowserApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.settings.timeline_t_top = Some(self.timeline.t_top);
         self.settings.timeline_pps = Some(self.timeline.pps);
-        eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+        if self.launch_source.as_ref() == Some(&self.settings.data_source) {
+            let mut s = self.settings.clone();
+            s.data_source = self.saved_source.clone();
+            eframe::set_value(storage, SETTINGS_KEY, &s);
+        } else {
+            eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+        }
     }
 
     fn on_exit(&mut self) {

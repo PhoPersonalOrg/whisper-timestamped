@@ -44,6 +44,7 @@ from scripts.transcribe_queue import (
     job_loop_action,
 )
 from scripts.strip_repetition_loops import strip_trailing_repetition_loops
+from scripts.export_transcript_archive import maybe_export_archive
 
 
 DEFAULT_FORMAT = "ios_whisper_app"
@@ -987,4 +988,5 @@ if __name__ == "__main__":
         print("\nInterrupted.", file=sys.stderr)
         sys.exit(130)
     print(f'All processing complete! output_files: {output_files}\n\ndone.')
+    maybe_export_archive()
 

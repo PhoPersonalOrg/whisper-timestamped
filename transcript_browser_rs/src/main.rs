@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+use transcript_browser::archive::{self, ExportOptions};
 use transcript_browser::discovery::{self, ScanRoot};
 use transcript_browser::index_cache;
 use transcript_browser::scan::{self, ScanMsg, ScanRequest};
@@ -17,15 +18,27 @@ struct Cli {
     bench: bool,
     gen_synthetic: Option<(PathBuf, usize)>,
     select: Option<String>,
+    export: bool,
+    db: Option<PathBuf>,
+    export_opts: ExportOptions,
 }
 
 const USAGE: &str = "transcript_browser [--config <x.arm.config>]... [--dir <folder>]... \
-[--known-defaults] [--archived] [--no-cache] [--select <name-substring>] [--bench] \
-[--gen-synthetic <out_dir> <count>]";
+[--known-defaults] [--archived] [--no-cache] [--select <name-substring>] [--db <archive.sqlite>] \
+[--bench] [--gen-synthetic <out_dir> <count>]
+
+transcript_browser export --db <archive.sqlite> [--config <x.arm.config>]... [--dir <folder>]... \
+[--known-defaults] [--archived] [--no-cache] [--include-raw] [--prune] [--force]
+  Writes every scanned transcript (text, words, metadata, full-text index) into one SQLite file.
+  Without --config/--dir it uses ~/sources.arm.config, ./transcriptions and the known default folders.";
 
 fn parse_cli() -> Result<Cli, String> {
     let mut cli = Cli::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == "export") {
+        args.next();
+        cli.export = true;
+    }
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
@@ -36,6 +49,10 @@ fn parse_cli() -> Result<Cli, String> {
             "--archived" => cli.include_archived = true,
             "--bench" => cli.bench = true,
             "--select" => cli.select = Some(value("--select")?),
+            "--db" => cli.db = Some(value("--db")?.into()),
+            "--include-raw" => cli.export_opts.include_raw = true,
+            "--prune" => cli.export_opts.prune = true,
+            "--force" => cli.export_opts.force = true,
             "--gen-synthetic" => {
                 let dir = value("--gen-synthetic")?;
                 let n = value("--gen-synthetic")?
@@ -60,7 +77,12 @@ fn cli_roots(cli: &Cli) -> (Vec<ScanRoot>, Vec<String>) {
             Err(e) => warnings.push(e),
         }
     }
-    roots.extend(cli.dirs.iter().cloned().map(ScanRoot::from_dir));
+    roots.extend(
+        cli.dirs
+            .iter()
+            .map(|d| std::path::absolute(d).unwrap_or_else(|_| d.clone()))
+            .map(ScanRoot::from_dir),
+    );
     if cli.known_defaults {
         roots.extend(discovery::known_format_default_roots());
     }
@@ -140,14 +162,113 @@ fn run_bench(cli: &Cli) {
     );
 }
 
+/// Release builds use the GUI subsystem; reattach to the launching terminal so
+/// CLI modes can print.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+/// Mirrors the GUI's first-run sources when no roots were given explicitly.
+fn export_roots(cli: &Cli) -> (Vec<ScanRoot>, Vec<String>) {
+    if !cli.configs.is_empty() || !cli.dirs.is_empty() || cli.known_defaults {
+        return cli_roots(cli);
+    }
+    let mut roots = Vec::new();
+    let mut warnings = Vec::new();
+    if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
+        let cfg = home.join("sources.arm.config");
+        if cfg.is_file() {
+            match discovery::roots_from_arm_config(&cfg) {
+                Ok(r) => roots.extend(r),
+                Err(e) => warnings.push(e),
+            }
+        }
+    }
+    let local = PathBuf::from("transcriptions");
+    if local.is_dir()
+        && let Ok(abs) = std::path::absolute(&local)
+    {
+        roots.push(ScanRoot::from_dir(abs));
+    }
+    roots.extend(discovery::known_format_default_roots());
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|r| seen.insert(r.path.to_string_lossy().to_lowercase().replace('\\', "/")));
+    (roots, warnings)
+}
+
+fn run_export(cli: &Cli) -> Result<(), String> {
+    let db = cli.db.clone().ok_or("export needs --db <archive.sqlite>")?;
+    let (roots, warnings) = export_roots(cli);
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+    if roots.is_empty() {
+        return Err("no transcript folders to export (pass --config or --dir)".into());
+    }
+    for r in &roots {
+        println!("root [{}] {}", r.label, r.path.display());
+    }
+    let req = ScanRequest {
+        roots,
+        include_archived: cli.include_archived,
+        use_cache: !cli.no_cache,
+        cache_path: index_cache::default_cache_path(),
+        generation: 1,
+    };
+    let records = std::sync::Mutex::new(Vec::new());
+    let stats = scan::run_scan(&req, &AtomicBool::new(false), &|m| match m {
+        ScanMsg::Records { records: r, .. } => records.lock().unwrap().extend(r),
+        ScanMsg::Warning { message, .. } => eprintln!("warning: {message}"),
+        _ => {}
+    });
+    let records = records.into_inner().unwrap();
+    println!(
+        "scanned {} transcripts ({} unreadable) in {:.1}s; exporting to {}",
+        records.len(),
+        stats.failed,
+        stats.total_time.as_secs_f32(),
+        db.display()
+    );
+    let last = std::sync::atomic::AtomicUsize::new(0);
+    let s = archive::export(&db, &records, &cli.export_opts, &|done, total| {
+        if total > 0 && (done == total || done - last.load(std::sync::atomic::Ordering::Relaxed) >= 500) {
+            last.store(done, std::sync::atomic::Ordering::Relaxed);
+            println!("  parsed {done}/{total}");
+        }
+    })?;
+    for f in &s.failed {
+        eprintln!("failed: {f}");
+    }
+    println!("{}", s.summary());
+    Ok(())
+}
+
 fn main() {
     let cli = match parse_cli() {
         Ok(c) => c,
         Err(e) => {
+            attach_parent_console();
             eprintln!("{e}");
             std::process::exit(2);
         }
     };
+    if cli.export || cli.bench || cli.gen_synthetic.is_some() {
+        attach_parent_console();
+    }
+    if cli.export {
+        if let Err(e) = run_export(&cli) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some((dir, n)) = &cli.gen_synthetic {
         match transcript_browser::synthetic::generate(dir, *n) {
             Ok(()) => println!("wrote {n} synthetic transcripts to {}", dir.display()),
@@ -167,6 +288,7 @@ fn main() {
         no_cache: cli.no_cache,
         include_archived: cli.include_archived,
         select: cli.select.clone(),
+        db: cli.db.clone(),
     }) {
         eprintln!("{e}");
         std::process::exit(1);

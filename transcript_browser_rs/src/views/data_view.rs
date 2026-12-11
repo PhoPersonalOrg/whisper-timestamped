@@ -141,7 +141,12 @@ impl BrowserApp {
                                                     let resp = ui.label(label);
                                                     resp.context_menu(|ui| {
                                                         if ui
-                                                            .button("Show in file manager")
+                                                            .add_enabled(
+                                                                a.path.exists(),
+                                                                egui::Button::new(
+                                                                    "Show in file manager",
+                                                                ),
+                                                            )
                                                             .clicked()
                                                         {
                                                             open_in_file_manager(&a.path);
@@ -282,7 +287,13 @@ impl BrowserApp {
 
 fn artifact_context_menu(resp: &egui::Response, r: &crate::model::RecordSummary) {
     resp.context_menu(|ui| {
-        if ui.button("Show in file manager").clicked() {
+        if ui
+            .add_enabled(
+                r.primary_artifact().path.exists(),
+                egui::Button::new("Show in file manager"),
+            )
+            .clicked()
+        {
             open_in_file_manager(&r.primary_artifact().path);
             ui.close();
         }

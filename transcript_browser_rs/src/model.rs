@@ -166,7 +166,7 @@ impl RecordSummary {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Word {
     pub text: String,
     pub start: f64,

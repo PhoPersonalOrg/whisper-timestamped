@@ -505,8 +505,14 @@ impl BrowserApp {
             if ui.button("Zoom timeline").clicked() {
                 self.zoom_to_record(id);
             }
-            if ui.button("Show in folder").clicked() {
-                open_in_file_manager(&rec.primary_artifact().path);
+            let path = rec.primary_artifact().path.clone();
+            let on_disk = !self.is_archive_mode() || path.exists();
+            if ui
+                .add_enabled(on_disk, egui::Button::new("Show in folder"))
+                .on_disabled_hover_text("Original file is not on this computer (archive)")
+                .clicked()
+            {
+                open_in_file_manager(&path);
             }
             let loaded = self.loader.peek(id);
             if ui
