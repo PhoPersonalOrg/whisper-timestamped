@@ -166,12 +166,15 @@ impl RecordSummary {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+/// Timed word. ``speaker`` is in-memory / JSON only; archive word blobs omit it
+/// (see ``ArchiveWord`` in ``archive.rs``) so older databases stay readable.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Word {
     pub text: String,
     pub start: f64,
     pub end: f64,
     pub conf: Option<f32>,
+    pub speaker: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -181,6 +184,7 @@ pub struct Segment {
     pub text: String,
     pub conf: Option<f32>,
     pub words: Vec<Word>,
+    pub speaker: Option<String>,
 }
 
 /// A conversation bubble: a segment, or a pause/sentence-delimited slice of a
@@ -192,6 +196,7 @@ pub struct Utterance {
     pub text: String,
     pub conf: Option<f32>,
     pub words: std::ops::Range<usize>,
+    pub speaker: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -207,6 +212,14 @@ const SENTENCE_MIN_S: f64 = 4.0;
 const CLAUSE_MIN_S: f64 = 18.0;
 const HARD_MAX_S: f64 = 30.0;
 
+fn speakers_differ(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(x), Some(y)) => x != y,
+        _ => true,
+    }
+}
+
 impl Transcript {
     pub fn from_segments(segments: Vec<Segment>) -> Self {
         let mut out = Transcript::default();
@@ -215,6 +228,10 @@ impl Transcript {
                 || seg.words.len() > MAX_UNSPLIT_SEGMENT_WORDS;
             if seg.words.is_empty() || !long {
                 let w0 = out.words.len();
+                let speaker = seg
+                    .speaker
+                    .clone()
+                    .or_else(|| seg.words.first().and_then(|w| w.speaker.clone()));
                 out.words.extend(seg.words);
                 let text = seg.text.trim().to_string();
                 if text.is_empty() && w0 == out.words.len() {
@@ -226,6 +243,7 @@ impl Transcript {
                     text,
                     conf: seg.conf,
                     words: w0..out.words.len(),
+                    speaker,
                 });
                 continue;
             }
@@ -240,7 +258,9 @@ impl Transcript {
                     let gap = w.start - prev.end;
                     let ends_sentence = prev.text.ends_with(['.', '?', '!']);
                     let ends_clause = prev.text.ends_with([',', ';', ':']);
-                    if gap >= PAUSE_SPLIT_S
+                    let speaker_change = speakers_differ(&prev.speaker, &w.speaker);
+                    if speaker_change
+                        || gap >= PAUSE_SPLIT_S
                         || (ends_sentence && dur >= SENTENCE_MIN_S)
                         || (ends_clause && dur >= CLAUSE_MIN_S)
                         || dur >= HARD_MAX_S
@@ -263,6 +283,7 @@ impl Transcript {
         let mut text = String::with_capacity(ws.iter().map(|w| w.text.len() + 1).sum());
         let mut conf_sum = 0.0f32;
         let mut conf_n = 0u32;
+        let speaker = ws.first().and_then(|w| w.speaker.clone());
         for w in ws {
             if !text.is_empty() {
                 text.push(' ');
@@ -283,6 +304,7 @@ impl Transcript {
                 fallback
             },
             words: range,
+            speaker,
         });
     }
 
@@ -317,6 +339,7 @@ mod tests {
             start,
             end,
             conf: None,
+            speaker: None,
         }
     }
 
@@ -353,6 +376,7 @@ mod tests {
             text: String::new(),
             conf: None,
             words,
+            speaker: None,
         };
         let t = Transcript::from_segments(vec![seg]);
         assert_eq!(t.utterances.len(), 2);
@@ -371,10 +395,52 @@ mod tests {
             text: " Hi.".into(),
             conf: Some(0.9),
             words: vec![w("Hi.", 1.0, 2.0)],
+            speaker: None,
         };
         let t = Transcript::from_segments(vec![seg]);
         assert_eq!(t.utterances.len(), 1);
         assert_eq!(t.utterances[0].text, "Hi.");
+    }
+
+    #[test]
+    fn long_segment_splits_on_speaker_change() {
+        let mut words = vec![
+            w("Hi", 0.0, 0.3),
+            w("there.", 0.3, 0.6),
+        ];
+        words[0].speaker = Some("User".into());
+        words[1].speaker = Some("User".into());
+        let mut yt = vec![
+            w("Welcome", 1.0, 1.4),
+            w("back", 1.4, 1.7),
+            w("everyone", 1.7, 2.2),
+            w("today", 2.2, 2.6),
+            w("we", 2.6, 2.8),
+            w("talk", 2.8, 3.1),
+            w("about", 3.1, 3.5),
+            w("code.", 3.5, 4.0),
+        ];
+        for w in &mut yt {
+            w.speaker = Some("YouTube".into());
+        }
+        words.append(&mut yt);
+        let seg = Segment {
+            start: 0.0,
+            end: 40.0,
+            text: String::new(),
+            conf: None,
+            words,
+            speaker: None,
+        };
+        let t = Transcript::from_segments(vec![seg]);
+        assert!(t.utterances.len() >= 2);
+        assert_eq!(t.utterances[0].speaker.as_deref(), Some("User"));
+        assert!(
+            t.utterances
+                .iter()
+                .skip(1)
+                .all(|u| u.speaker.as_deref() == Some("YouTube"))
+        );
     }
 
     #[test]

@@ -70,8 +70,10 @@ pub fn full(bytes: &[u8]) -> (Vec<Segment>, Option<Ts>) {
                     start: w.start,
                     end: w.end,
                     conf: w.confidence,
+                    speaker: None,
                 })
                 .collect(),
+            speaker: None,
         });
     }
     (segments, origin)

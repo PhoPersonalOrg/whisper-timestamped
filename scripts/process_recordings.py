@@ -44,6 +44,11 @@ from scripts.transcribe_queue import (
     job_loop_action,
 )
 from scripts.strip_repetition_loops import strip_trailing_repetition_loops
+from scripts.label_media_speakers import (
+    attach_label_meta,
+    is_pholog_format_id,
+    label_dense_media_speakers,
+)
 from scripts.export_transcript_archive import maybe_export_archive
 
 
@@ -400,6 +405,32 @@ def _get_or_load_model(
     return model
 
 
+def _resolve_job_format_id(format_id: Optional[str], filelist_df: Optional[pd.DataFrame], persist_idx) -> Optional[str]:
+    """Prefer per-row ``format_id`` from the filelist when present; else the batch format."""
+    if filelist_df is not None and persist_idx is not None and "format_id" in filelist_df.columns:
+        try:
+            raw = filelist_df.loc[persist_idx, "format_id"]
+        except Exception:
+            raw = None
+        if raw is not None and pd.notna(raw) and str(raw).strip():
+            return str(raw).strip()
+        ## END if row format_id....
+    ## END if filelist has format_id....
+
+    if format_id is not None and str(format_id).strip():
+        return str(format_id).strip()
+    return None
+
+
+def _should_label_dense_media(label_dense_media: Optional[bool], job_format_id: Optional[str]) -> bool:
+    """Auto-enable dense-media speaker labeling for PhoLog jobs unless explicitly overridden."""
+    if label_dense_media is True:
+        return True
+    if label_dense_media is False:
+        return False
+    return is_pholog_format_id(job_format_id)
+
+
 def process_recordings(
     recordings_dir: Optional[Path] = None,
     output_dir=None,
@@ -422,6 +453,8 @@ def process_recordings(
     result_corrector: Optional[Callable] = None,
     version_policy: str = VERSION_POLICY_SKIP_IF_EXISTS,
     promote_hash: Optional[str] = None,
+    format_id: Optional[str] = None,
+    label_dense_media: Optional[bool] = None,
 ):
     has_filelist = filelist_csv is not None
     has_dir = recordings_dir is not None
@@ -778,6 +811,27 @@ def process_recordings(
                     )
                 ## END if strip_info.changed....
 
+                job_format_id = _resolve_job_format_id(format_id, filelist_df, persist_idx)
+                if _should_label_dense_media(label_dense_media, job_format_id):
+                    result, media_info = label_dense_media_speakers(result)
+                    result = attach_label_meta(result, media_info)
+                    if media_info.changed:
+                        print(
+                            f"  ~ Labeled dense media speakers: "
+                            f"YouTube={media_info.youtube_words} "
+                            f"User={media_info.user_words} words "
+                            f"({len(media_info.media_intervals)} interval(s); "
+                            f"{media_info.original_segments} → "
+                            f"{media_info.final_segments} segments)"
+                        )
+                    else:
+                        print(
+                            f"  ~ Labeled speakers: User={media_info.user_words} words "
+                            f"(no dense media / YouTube detected)"
+                        )
+                    ## END if media_info.changed....
+                ## END if dense media labeling....
+
                 if result_corrector is not None:
                     result = result_corrector(result)
 
@@ -983,6 +1037,7 @@ if __name__ == "__main__":
             model_name="turbo",
             crisper_mode="verbatim",
             crisper_runtime="auto",  # CT2 on WSL2 with --extra crisper_ct2; transformers on Windows
+            format_id=args.format_id,
         )
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)

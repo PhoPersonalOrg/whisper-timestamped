@@ -18,10 +18,48 @@ use flate2::write::ZlibEncoder;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::{Artifact, ArtifactKind, RecordSummary, Segment, TimeSource, Transcript, Word};
 use crate::parse;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// Bincode layout for archived words — intentionally omits ``speaker`` so
+/// databases written before speaker labels remain readable.
+#[derive(Serialize, Deserialize)]
+struct ArchiveWord {
+    text: String,
+    start: f64,
+    end: f64,
+    conf: Option<f32>,
+}
+
+fn words_to_archive(words: &[Word]) -> Vec<ArchiveWord> {
+    words
+        .iter()
+        .map(|w| ArchiveWord {
+            text: w.text.clone(),
+            start: w.start,
+            end: w.end,
+            conf: w.conf,
+        })
+        .collect()
+}
+
+fn words_from_archive(words: Vec<ArchiveWord>, speaker: Option<&str>) -> Vec<Word> {
+    let sp = speaker.map(str::to_string);
+    words
+        .into_iter()
+        .map(|w| Word {
+            text: w.text,
+            start: w.start,
+            end: w.end,
+            conf: w.conf,
+            speaker: sp.clone(),
+        })
+        .collect()
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -60,7 +98,8 @@ CREATE TABLE IF NOT EXISTS segments (
     start_s       REAL NOT NULL,
     end_s         REAL NOT NULL,
     text          TEXT NOT NULL,
-    conf          REAL
+    conf          REAL,
+    speaker       TEXT
 );
 CREATE INDEX IF NOT EXISTS segments_recording ON segments(recording_id, idx);
 CREATE TABLE IF NOT EXISTS words (
@@ -229,12 +268,31 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
         .optional()
         .map_err(err)?;
-    if let Some(v) = found.and_then(|v| v.parse::<i64>().ok())
-        && v > SCHEMA_VERSION
-    {
+    let version = found.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    if version > SCHEMA_VERSION {
         return Err(format!(
-            "archive schema v{v} is newer than this build (v{SCHEMA_VERSION})"
+            "archive schema v{version} is newer than this build (v{SCHEMA_VERSION})"
         ));
+    }
+    if version > 0 && version < 2 {
+        // v1 → v2: nullable speaker on segments (word blobs unchanged).
+        let has_speaker: bool = conn
+            .prepare("PRAGMA table_info(segments)")
+            .map_err(err)?
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(err)?
+            .filter_map(|c| c.ok())
+            .any(|name| name == "speaker");
+        if !has_speaker {
+            conn.execute("ALTER TABLE segments ADD COLUMN speaker TEXT", [])
+                .map_err(err)?;
+        }
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA_VERSION.to_string()],
+        )
+        .map_err(err)?;
     }
     Ok(())
 }
@@ -352,18 +410,26 @@ fn parse_record(r: &RecordSummary, include_raw: bool) -> Result<Parsed, String> 
 
 fn write_content(tx: &Transaction<'_>, id: i64, p: Parsed) -> Result<(), String> {
     delete_content(tx, id)?;
-    let mut words: Vec<Vec<Word>> = Vec::with_capacity(p.segments.len());
+    let mut words: Vec<Vec<ArchiveWord>> = Vec::with_capacity(p.segments.len());
     {
         let mut ins = tx
             .prepare_cached(
-                "INSERT INTO segments (recording_id, idx, start_s, end_s, text, conf) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO segments (recording_id, idx, start_s, end_s, text, conf, speaker) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .map_err(err)?;
         for (i, s) in p.segments.into_iter().enumerate() {
-            ins.execute(params![id, i as i64, s.start, s.end, s.text, s.conf])
-                .map_err(err)?;
-            words.push(s.words);
+            ins.execute(params![
+                id,
+                i as i64,
+                s.start,
+                s.end,
+                s.text,
+                s.conf,
+                s.speaker
+            ])
+            .map_err(err)?;
+            words.push(words_to_archive(&s.words));
         }
     }
     if words.iter().any(|w| !w.is_empty()) {
@@ -678,7 +744,10 @@ impl ArchiveReader {
             .map_err(err)?
             .ok_or_else(|| format!("{} is not in the archive", key.base))?;
         let mut stmt = conn
-            .prepare("SELECT start_s, end_s, text, conf FROM segments WHERE recording_id = ?1 ORDER BY idx")
+            .prepare(
+                "SELECT start_s, end_s, text, conf, speaker FROM segments \
+                 WHERE recording_id = ?1 ORDER BY idx",
+            )
             .map_err(err)?;
         let mut segments: Vec<Segment> = stmt
             .query_map([id], |r| {
@@ -688,6 +757,7 @@ impl ArchiveReader {
                     text: r.get(2)?,
                     conf: r.get(3)?,
                     words: Vec::new(),
+                    speaker: r.get(4)?,
                 })
             })
             .map_err(err)?
@@ -698,9 +768,11 @@ impl ArchiveReader {
             .optional()
             .map_err(err)?;
         if let Some(blob) = blob {
-            let words: Vec<Vec<Word>> = bincode::deserialize(&decompress(&blob)?).map_err(err)?;
+            let words: Vec<Vec<ArchiveWord>> =
+                bincode::deserialize(&decompress(&blob)?).map_err(err)?;
             for (s, w) in segments.iter_mut().zip(words) {
-                s.words = w;
+                let sp = s.speaker.as_deref();
+                s.words = words_from_archive(w, sp);
             }
         }
         Ok(segments)

@@ -58,7 +58,10 @@ pub struct ConvLayout {
 struct Palette {
     bubble: Color32,
     bubble_hover: Color32,
+    bubble_youtube: Color32,
+    bubble_youtube_hover: Color32,
     text: Color32,
+    text_youtube: Color32,
     accent: Color32,
     meta: Color32,
     rail: Color32,
@@ -71,7 +74,10 @@ fn palette(dark: bool) -> Palette {
         Palette {
             bubble: Color32::from_rgb(58, 58, 60),
             bubble_hover: Color32::from_rgb(72, 72, 76),
+            bubble_youtube: Color32::from_rgb(42, 42, 54),
+            bubble_youtube_hover: Color32::from_rgb(54, 54, 68),
             text: Color32::from_rgb(242, 242, 247),
+            text_youtube: Color32::from_rgb(168, 168, 184),
             accent: Color32::from_rgb(10, 132, 255),
             meta: Color32::from_rgb(150, 150, 158),
             rail: Color32::from_rgb(80, 80, 86),
@@ -82,7 +88,10 @@ fn palette(dark: bool) -> Palette {
         Palette {
             bubble: Color32::from_rgb(233, 233, 235),
             bubble_hover: Color32::from_rgb(220, 220, 224),
+            bubble_youtube: Color32::from_rgb(236, 232, 240),
+            bubble_youtube_hover: Color32::from_rgb(224, 220, 232),
             text: Color32::from_rgb(10, 10, 12),
+            text_youtube: Color32::from_rgb(90, 90, 110),
             accent: Color32::from_rgb(0, 122, 255),
             meta: Color32::from_rgb(120, 120, 128),
             rail: Color32::from_rgb(200, 200, 206),
@@ -90,6 +99,10 @@ fn palette(dark: bool) -> Palette {
             chip_text: Color32::from_rgb(90, 90, 98),
         }
     }
+}
+
+fn is_youtube_speaker(speaker: Option<&str>) -> bool {
+    speaker.is_some_and(|s| s.eq_ignore_ascii_case("youtube"))
 }
 
 fn build_layout(
@@ -156,8 +169,15 @@ fn build_layout(
         } else {
             u.text.clone()
         };
-        let galley = painter.layout(text, font.clone(), pal.text, max_text_w);
-        let meta = format!("{}   {}", timefmt::hms(abs), timefmt::offset(u.start));
+        let youtube = is_youtube_speaker(u.speaker.as_deref());
+        let text_color = if youtube { pal.text_youtube } else { pal.text };
+        let galley = painter.layout(text, font.clone(), text_color, max_text_w);
+        let meta = match u.speaker.as_deref() {
+            Some(sp) if !sp.is_empty() => {
+                format!("{} · {}   {}", sp, timefmt::hms(abs), timefmt::offset(u.start))
+            }
+            _ => format!("{}   {}", timefmt::hms(abs), timefmt::offset(u.start)),
+        };
         let meta_w = painter
             .layout_no_wrap(meta.clone(), meta_font.clone(), pal.meta)
             .size()
@@ -340,15 +360,27 @@ impl BrowserApp {
                         width: bw,
                     } => {
                         let utt = *utt;
-                        let r = Rect::from_min_size(
-                            pos2(origin.x + BUBBLE_LEFT, top),
-                            vec2(*bw, item.h),
-                        );
+                        let u_ref = &t.utterances[utt];
+                        let youtube = is_youtube_speaker(u_ref.speaker.as_deref());
+                        let max_bubble_w = (rect.width() - BUBBLE_LEFT - 16.0).max(80.0);
+                        let bubble_w = (*bw).min(max_bubble_w);
+                        let left = if youtube {
+                            (origin.x + rect.width() - 16.0 - bubble_w).max(origin.x + BUBBLE_LEFT)
+                        } else {
+                            origin.x + BUBBLE_LEFT
+                        };
+                        let r = Rect::from_min_size(pos2(left, top), vec2(bubble_w, item.h));
                         let resp =
                             ui.interact(r, ui.scope_id().with(("bubble", utt)), Sense::click());
                         let is_hl = highlight == Some(utt);
                         let fill = if is_hl {
                             pal.accent
+                        } else if youtube {
+                            if resp.hovered() {
+                                pal.bubble_youtube_hover
+                            } else {
+                                pal.bubble_youtube
+                            }
                         } else if resp.hovered() {
                             pal.bubble_hover
                         } else {
@@ -361,8 +393,9 @@ impl BrowserApp {
                         } else {
                             None
                         };
+                        let body_color = if youtube { pal.text_youtube } else { pal.text };
                         if let Some(job) = hover_job {
-                            painter.galley(text_pos, painter.layout_job(job), pal.text);
+                            painter.galley(text_pos, painter.layout_job(job), body_color);
                         } else if is_hl {
                             painter.galley_with_override_text_color(
                                 text_pos,
@@ -370,7 +403,7 @@ impl BrowserApp {
                                 Color32::WHITE,
                             );
                         } else {
-                            painter.galley(text_pos, galley.clone(), pal.text);
+                            painter.galley(text_pos, galley.clone(), body_color);
                         }
                         let meta_color = if is_hl {
                             Color32::from_white_alpha(200)

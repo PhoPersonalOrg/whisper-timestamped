@@ -39,6 +39,7 @@ class WordTiming:
     start: float
     end: float
     confidence: Optional[float] = None
+    speaker: Optional[str] = None
 
 
 @dataclass
@@ -48,6 +49,7 @@ class SegmentTiming:
     end: float
     confidence: Optional[float] = None
     words: List[WordTiming] = field(default_factory=list)
+    speaker: Optional[str] = None
 
 
 @dataclass
@@ -206,12 +208,14 @@ def _load_from_json(path: Path) -> Optional[TranscriptDoc]:
             if not wtxt:
                 continue
             wconf = w.get("confidence")
+            wsp = w.get("speaker")
             words.append(
                 WordTiming(
                     text=wtxt,
                     start=float(w.get("start", 0.0)),
                     end=float(w.get("end", 0.0)),
                     confidence=float(wconf) if wconf is not None else None,
+                    speaker=str(wsp).strip() if wsp is not None and str(wsp).strip() else None,
                 )
             )
         ## END for w in words_raw....
@@ -221,6 +225,14 @@ def _load_from_json(path: Path) -> Optional[TranscriptDoc]:
         if not txt and words:
             txt = " ".join(w.text for w in words)
         conf = s.get("confidence")
+        ssp = s.get("speaker")
+        if (ssp is None or not str(ssp).strip()) and words:
+            word_speakers = {w.speaker for w in words if w.speaker}
+            if len(word_speakers) == 1:
+                ssp = next(iter(word_speakers))
+            ## END if single word speaker....
+        ## END if infer segment speaker....
+
         segments.append(
             SegmentTiming(
                 text=txt,
@@ -228,6 +240,7 @@ def _load_from_json(path: Path) -> Optional[TranscriptDoc]:
                 end=float(s.get("end", 0.0)),
                 confidence=float(conf) if conf is not None else None,
                 words=words,
+                speaker=str(ssp).strip() if ssp is not None and str(ssp).strip() else None,
             )
         )
     ## END for s in data.get("segments", [])....
@@ -451,13 +464,30 @@ def _chat_header_lines(doc: TranscriptDoc) -> List[str]:
     return lines
 
 
-def _bubble_html(text: str, *, pre_escaped: bool = False) -> str:
-    """Left-leaning chat bubble (QTextDocument-friendly markup)."""
+def _is_youtube_speaker(speaker: Optional[str]) -> bool:
+    return bool(speaker) and str(speaker).strip().lower() == "youtube"
+
+
+def _bubble_html(text: str, *, pre_escaped: bool = False, speaker: Optional[str] = None) -> str:
+    """Chat bubble; User left / primary, YouTube right / muted secondary."""
     body = text if pre_escaped else html.escape(text)
+    youtube = _is_youtube_speaker(speaker)
+    if youtube:
+        bg, fg = "#2a2a36", "#a8a8b8"
+        # Right-leaning secondary bubble
+        return (
+            "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">"
+            "<tr><td width=\"18%\"></td><td>"
+            f"<div style=\"background-color: {bg}; color: {fg}; "
+            "font-size: 13px; line-height: 1.45; padding: 10px 14px; "
+            f"border-radius: 16px;\">{body}</div>"
+            "</td><td width=\"4\"></td></tr></table>"
+        )
+    bg, fg = "#3a3a5c", "#e0e0ef"
     return (
         "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">"
         "<tr><td width=\"4\"></td><td>"
-        "<div style=\"background-color: #3a3a5c; color: #e0e0ef; "
+        f"<div style=\"background-color: {bg}; color: {fg}; "
         "font-size: 13px; line-height: 1.45; padding: 10px 14px; "
         f"border-radius: 16px;\">{body}</div>"
         "</td><td width=\"18%\"></td></tr></table>"
@@ -519,12 +549,20 @@ def render_html(doc: TranscriptDoc, *, include_words: bool = False) -> str:
 
         time_label = format_segment_time(seg.start, doc.recording_start)
         conf_label = _confidence_pct(seg.confidence)
-        time_extra = f" · {conf_label}" if conf_label else ""
+        bits = [time_label]
+        if seg.speaker:
+            bits.append(str(seg.speaker))
+        ## END if seg.speaker....
+        if conf_label:
+            bits.append(conf_label)
+        ## END if conf_label....
+        align = "right" if _is_youtube_speaker(seg.speaker) else "left"
+        speaker_color = "#8a8a9a" if _is_youtube_speaker(seg.speaker) else "#6e6e88"
         parts.append(
-            "<p align=\"center\" style=\"color: #6e6e88; font-size: 11px; "
-            f"margin: 12px 0 4px 0;\">{html.escape(time_label + time_extra)}</p>"
+            f"<p align=\"{align}\" style=\"color: {speaker_color}; font-size: 11px; "
+            f"margin: 12px 8px 4px 8px;\">{html.escape(' · '.join(bits))}</p>"
         )
-        parts.append(_bubble_html(seg.text))
+        parts.append(_bubble_html(seg.text, speaker=seg.speaker))
 
         if include_words and seg.words:
             word_bits: List[str] = []
@@ -586,8 +624,14 @@ def render_plain(doc: TranscriptDoc, *, include_words: bool = False) -> str:
 
         time_label = format_segment_time(seg.start, doc.recording_start)
         conf_label = _confidence_pct(seg.confidence)
-        head = time_label if not conf_label else f"{time_label}  {conf_label}"
-        lines.append(head)
+        bits = [time_label]
+        if seg.speaker:
+            bits.append(str(seg.speaker))
+        ## END if seg.speaker....
+        if conf_label:
+            bits.append(conf_label)
+        ## END if conf_label....
+        lines.append("  ".join(bits))
         lines.append(seg.text)
         if include_words and seg.words:
             word_line = "  ".join(

@@ -46,6 +46,8 @@ struct FullSeg {
     #[serde(default)]
     confidence: Option<f32>,
     #[serde(default)]
+    speaker: Option<String>,
+    #[serde(default)]
     words: Vec<FullWord>,
 }
 
@@ -59,6 +61,8 @@ struct FullWord {
     end: f64,
     #[serde(default, alias = "probability")]
     confidence: Option<f32>,
+    #[serde(default)]
+    speaker: Option<String>,
 }
 
 pub fn params_backend_model(v: &serde_json::Value) -> (Option<String>, Option<String>) {
@@ -102,12 +106,8 @@ pub fn full(bytes: &[u8]) -> ParseResult<Vec<Segment>> {
     Ok(doc
         .segments
         .into_iter()
-        .map(|s| Segment {
-            start: s.start,
-            end: s.end,
-            text: s.text,
-            conf: s.confidence,
-            words: s
+        .map(|s| {
+            let words: Vec<Word> = s
                 .words
                 .into_iter()
                 .map(|w| Word {
@@ -115,8 +115,26 @@ pub fn full(bytes: &[u8]) -> ParseResult<Vec<Segment>> {
                     start: w.start,
                     end: w.end,
                     conf: w.confidence,
+                    speaker: w.speaker,
                 })
-                .collect(),
+                .collect();
+            let speaker = s.speaker.or_else(|| {
+                let mut iter = words.iter().filter_map(|w| w.speaker.as_ref());
+                let first = iter.next()?.clone();
+                if iter.all(|sp| sp == &first) {
+                    Some(first)
+                } else {
+                    None
+                }
+            });
+            Segment {
+                start: s.start,
+                end: s.end,
+                text: s.text,
+                conf: s.confidence,
+                words,
+                speaker,
+            }
         })
         .collect())
 }
