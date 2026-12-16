@@ -1,13 +1,14 @@
 import argparse
 import json
+import os
 import queue
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Deque, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -23,8 +24,7 @@ try:
     TORCH_AVAILABLE = True
 except Exception:
     TORCH_AVAILABLE = False
-
-from faster_whisper import WhisperModel
+    torch = None
 
 try:
     from pylsl import StreamInfo, StreamOutlet
@@ -33,12 +33,28 @@ except Exception:
     LSL_AVAILABLE = False
 
 
+def _startup_mark(label: str, since: float) -> None:
+    if os.environ.get("PHOLOG_STARTUP_TIMING", "").lower() not in ("1", "true", "yes"):
+        return
+    print(f"[startup] {label}: {time.perf_counter() - since:.3f}s", flush=True)
+
+
+def _default_live_model() -> str:
+    """Prefer MLX Cohere on Apple Silicon; otherwise faster-whisper large-v3."""
+    import platform
+    import sys
+
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        return "cohere-transcribe-2-8bit"
+    return "large-v3"
+
+
 @dataclass
 class LiveConfig:
-    model: str = "small"
-    device: Optional[str] = None  # "cuda"|"cpu"|None(auto)
+    model: str = field(default_factory=_default_live_model)
+    device: Optional[str] = "cuda"  # "cuda"|"cpu"|None(auto)
     compute_type: Optional[str] = None  # "float16"|"int8"|None(auto)
-    language: Optional[str] = None
+    language: Optional[str] = "en"
     beam_size: int = 1
     vad_filter: bool = True
     chunk_length_s: float = 15.0
@@ -55,6 +71,13 @@ class LiveConfig:
     no_speech_threshold: float = 0.6
     logprob_threshold: float = -1.0
     temperature: float = 0.0
+    hotwords: Optional[List[str]] = None
+    initial_prompt: Optional[str] = None
+    emission_corrector: Optional[Callable[[Dict], Dict]] = None
+    # Used when model is CrisperWhisper / Cohere (ignored by faster-whisper).
+    crisper_mode: str = "verbatim"
+    crisper_runtime: str = "auto"
+    cohere_transcript_mode: str = "verbatim"
 
 
 class RingBuffer:
@@ -100,16 +123,21 @@ class RingBuffer:
 class LiveTranscriber:
     def __init__(self, cfg: LiveConfig):
         self.cfg = cfg
-        # Auto device/compute_type selection
-        if self.cfg.device is None:
-            self.cfg.device = "cuda" if TORCH_AVAILABLE and torch.cuda.is_available() else "cpu"
-        if self.cfg.compute_type is None:
-            self.cfg.compute_type = "float16" if self.cfg.device == "cuda" else "int8"
+        # Resolve auto (None) without mutating cfg so GUI settings keep device/compute_type as None
+        self._resolved_device = cfg.device or ("cuda" if TORCH_AVAILABLE and torch.cuda.is_available() else "cpu")
+        self._resolved_compute_type = cfg.compute_type or ("float16" if self._resolved_device == "cuda" else "int8")
 
-        self.model = WhisperModel(
-            self.cfg.model,
-            device=self.cfg.device,
-            compute_type=self.cfg.compute_type,
+        _t_model = time.perf_counter()
+        from whisper_timestamped.live_backends import create_live_engine
+
+        self._backend_kind, self._engine = create_live_engine(
+            cfg, device=self._resolved_device, compute_type=self._resolved_compute_type
+        )
+        # Keep ``self.model`` for any external code that peeked at WhisperModel
+        self.model = getattr(self._engine, "model", getattr(self._engine, "wrapper", None))
+        _startup_mark(
+            f"live engine {self._backend_kind!r} ({self.cfg.model!r}) construct",
+            _t_model,
         )
 
         self.recording_start_time = datetime.now()
@@ -146,13 +174,9 @@ class LiveTranscriber:
         self.jsonl_path = self.basepath.with_suffix(".jsonl")
         self.wav_path = self.basepath.with_suffix(".wav")
 
-    def _audio_callback(self, indata, frames, time_info, status):  # called by sounddevice thread
-        if status:
-            # Drop if queue full to avoid backpressure
-            pass
-        mono = indata[:, 0] if indata.ndim == 2 else indata
+    def _on_hub_audio(self, data):  # called by MicCaptureHub (PortAudio thread)
         try:
-            self._audio_q.put_nowait(mono.copy())
+            self._audio_q.put_nowait(data)
         except queue.Full:
             # Drop the block; ring buffer continues via writer thread
             pass
@@ -215,44 +239,21 @@ class LiveTranscriber:
             # Compute absolute offset of the start of this window
             window_start_abs_sec = max(0.0, (samples_written - len(audio)) / sample_rate)
 
-            # Run inference on the window tail
-            # We want word timestamps for robust dedup
+            # Run inference on the window tail (faster-whisper / Crisper / Cohere)
             try:
-                segments, info = self.model.transcribe(
-                    audio,
-                    language=self.cfg.language,
-                    beam_size=self.cfg.beam_size,
-                    vad_filter=self.cfg.vad_filter,
-                    temperature=self.cfg.temperature,
-                    word_timestamps=self.cfg.word_timestamps,
-                    no_speech_threshold=self.cfg.no_speech_threshold,
-                    condition_on_previous_text=True,
-                )
-            except TypeError as e:
-                # Fallback for older faster-whisper versions that don't support some kwargs
-                try:
-                    segments, info = self.model.transcribe(
-                        audio,
-                        language=self.cfg.language,
-                        beam_size=self.cfg.beam_size,
-                        vad_filter=self.cfg.vad_filter,
-                        temperature=self.cfg.temperature,
-                        word_timestamps=self.cfg.word_timestamps,
-                    )
-                except Exception:
-                    continue
+                segments = self._engine.transcribe_window(audio)
             except Exception:
                 continue
 
             new_emissions: List[dict] = []
-            for seg in segments:  # seg is faster_whisper.transcribe.Segment
-                # faster-whisper segment times are relative to provided audio
+            for seg in segments:
+                # Segment times are relative to the provided audio window
                 seg_start = window_start_abs_sec + max(0.0, float(seg.start))
                 seg_end = window_start_abs_sec + max(0.0, float(seg.end))
 
                 new_words = []
                 max_new_end = self._last_emitted_time
-                if getattr(seg, "words", None):
+                if seg.words:
                     for w in seg.words:
                         w_start = window_start_abs_sec + float(w.start)
                         w_end = window_start_abs_sec + float(w.end)
@@ -263,7 +264,7 @@ class LiveTranscriber:
                                 "text": w.word,
                                 "start": w_start,
                                 "end": w_end,
-                                "probability": getattr(w, "probability", None),
+                                "probability": w.probability,
                             }
                         )
                         if w_end > max_new_end:
@@ -272,7 +273,13 @@ class LiveTranscriber:
                     # Fallback to segment-level if no words available
                     if seg_end <= self._last_emitted_time + 0.02:
                         continue
-                    new_words.append({"text": seg.text.strip(), "start": seg_start, "end": seg_end})
+                    new_words.append(
+                        {
+                            "text": (seg.text or "").strip(),
+                            "start": seg_start,
+                            "end": seg_end,
+                        }
+                    )
                     max_new_end = max(max_new_end, seg_end)
 
                 if not new_words:
@@ -289,30 +296,30 @@ class LiveTranscriber:
                     "absolute_end": abs_end,
                     "words": new_words,
                 }
+                if self.cfg.emission_corrector is not None:
+                    emission = self.cfg.emission_corrector(emission)
                 new_emissions.append(emission)
                 self._last_emitted_time = max_new_end
 
             if new_emissions:
                 self._emit(new_emissions)
 
-    def start(self):
-        if sd is None:
-            raise RuntimeError("sounddevice/soundfile not available. Please install extras.")
+    def start(self, hub=None):
+        from whisper_timestamped.audio_capture import get_shared_mic_hub
 
         # Start audio capture
         self._stop_event.clear()
         self._writer_thread = threading.Thread(target=self._audio_writer, daemon=True)
         self._writer_thread.start()
 
-        self._stream = sd.InputStream(
-            samplerate=self.cfg.sample_rate,
+        self._hub = hub if hub is not None else get_shared_mic_hub()
+        self._hub.subscribe(
+            self._on_hub_audio,
+            sample_rate=self.cfg.sample_rate,
             channels=self.cfg.channels,
             dtype=self.cfg.dtype,
             device=self.cfg.mic_device,
-            blocksize=int(self.cfg.sample_rate * 0.05),  # ~50ms blocks
-            callback=self._audio_callback,
         )
-        self._stream.start()
 
         # Start inference loop
         self._transcribe_thread = threading.Thread(target=self._transcriber_loop, daemon=True)
@@ -320,12 +327,13 @@ class LiveTranscriber:
 
     def stop(self):
         self._stop_event.set()
-        try:
-            if hasattr(self, "_stream"):
-                self._stream.stop()
-                self._stream.close()
-        except Exception:
-            pass
+        hub = getattr(self, "_hub", None)
+        if hub is not None:
+            try:
+                hub.unsubscribe(self._on_hub_audio)
+            except Exception:
+                pass
+            self._hub = None
         if hasattr(self, "_transcribe_thread"):
             self._transcribe_thread.join(timeout=2.0)
         if hasattr(self, "_writer_thread"):
@@ -333,11 +341,24 @@ class LiveTranscriber:
 
 
 def cli(argv: Optional[List[str]] = None):
-    p = argparse.ArgumentParser(description="Near real-time microphone transcription with faster-whisper")
-    p.add_argument("--model", default="small", help="Model size or path (e.g., tiny, base, small, medium, large-v3)")
-    p.add_argument("--device", default=None, help="cuda or cpu (auto if omitted)")
+    p = argparse.ArgumentParser(
+        description=(
+            "Near real-time microphone transcription "
+            "(faster-whisper, CrisperWhisper, Cohere, or MLX Cohere on Apple Silicon)"
+        )
+    )
+    p.add_argument(
+        "--model",
+        default=_default_live_model(),
+        help=(
+            "Model id: faster-whisper size (tiny…large-v3-turbo), "
+            "crisperwhisper-turbo, cohere-transcribe-2-nano, "
+            "cohere-transcribe-2-8bit (MLX), or a HF id"
+        ),
+    )
+    p.add_argument("--device", default="cuda", help="cuda or cpu (auto if omitted)")
     p.add_argument("--compute-type", dest="compute_type", default=None, help="float16, int8, int8_float16, etc. (auto if omitted)")
-    p.add_argument("--language", default=None, help="Hint language code (auto-detect if omitted)")
+    p.add_argument("--language", default="en", help="Hint language code (auto-detect if omitted)")
     p.add_argument("--beam-size", dest="beam_size", type=int, default=1)
     p.add_argument("--no-vad", dest="no_vad", action="store_true", help="Disable internal VAD filter")
     p.add_argument("--chunk-length", dest="chunk_length_s", type=float, default=15.0, help="Inference window seconds")
@@ -378,7 +399,7 @@ def cli(argv: Optional[List[str]] = None):
 
     lt = LiveTranscriber(cfg)
     print(
-        f"Starting live transcription -> JSONL: {lt.jsonl_path.as_posix()} WAV: {lt.wav_path.as_posix() if cfg.write_audio_wav else '(disabled)'} | device={lt.cfg.device} compute_type={lt.cfg.compute_type}"
+        f"Starting live transcription -> JSONL: {lt.jsonl_path.as_posix()} WAV: {lt.wav_path.as_posix() if cfg.write_audio_wav else '(disabled)'} | device={lt._resolved_device} compute_type={lt._resolved_compute_type}"
     )
     try:
         lt.start()

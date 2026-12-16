@@ -1,33 +1,15 @@
 from typing import Dict, List, Tuple, Optional, Callable, Union, Any
-from copy import deepcopy
-from RealtimeSTT import AudioToTextRecorder
-import pyautogui
+from pathlib import Path
+import json
 import pylsl
 import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox, filedialog
-import pyxdf
 from datetime import datetime, timedelta
 import os
 import threading
 import time
-import numpy as np
-import json
-import pickle
-import mne
-from pathlib import Path
-import pystray
-from PIL import Image, ImageDraw
-import keyboard
-import pyautogui
-import socket
-import sys
 import logging
 
-from phopylslhelper.general_helpers import unwrap_single_element_listlike_if_needed, readable_dt_str, from_readable_dt_str, localize_datetime_to_timezone, tz_UTC, tz_Eastern, _default_tz
-from phopylslhelper.easy_time_sync import EasyTimeSyncParsingMixin
-
-# Import the live transcription components
-from whisper_timestamped.live import LiveTranscriber, LiveConfig
 try:
     import sounddevice as sd
     AUDIO_AVAILABLE = True
@@ -35,20 +17,51 @@ except ImportError:
     AUDIO_AVAILABLE = False
     sd = None
 
-import os  # add at top if not present
-program_lock_port = int(os.environ.get("LIVE_WHISPER_LOCK_PORT", 13371))
-
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
+
+_WHISPER_LIVE_TRANSCRIPTS_DIR_RAW = Path(r"E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/live_transcripts")
+_resolved_whisper_live_transcripts_dir: Optional[Path] = None
 
 
-_default_xdf_folder = Path(r'E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs').resolve()
-# _default_xdf_folder = Path('/media/halechr/MAX/cloud/University of Michigan Dropbox/Pho Hale/Personal/LabRecordedTextLog').resolve() ## Lab computer
+def get_whisper_live_transcripts_dir() -> Path:
+    global _resolved_whisper_live_transcripts_dir
+    if _resolved_whisper_live_transcripts_dir is None:
+        _resolved_whisper_live_transcripts_dir = _WHISPER_LIVE_TRANSCRIPTS_DIR_RAW.resolve()
+    return _resolved_whisper_live_transcripts_dir
 
-whisper_audio_out_dir: Path = Path("L:/ScreenRecordings/EyeTrackerVR_Recordings/audio").resolve()
-whisper_transcripts_dir: Path = Path("L:/ScreenRecordings/EyeTrackerVR_Recordings/transcriptions").resolve()
-whisper_lsl_converted_transcripts_dir: Path = whisper_transcripts_dir.joinpath('LSL_Converted').resolve()
-whisper_live_transcripts_dir: Path = Path("E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/live_transcripts").resolve()
+
+def _import_live_transcription():
+    from whisper_timestamped.live import LiveTranscriber, LiveConfig
+    return LiveTranscriber, LiveConfig
+
+
+# Live mic model ids. Use ``crisperwhisper-turbo`` (not bare ``turbo``) so it is
+# not confused with OpenAI / faster-whisper ``large-v3-turbo``.
+LIVE_MODEL_CHOICES = [
+    "tiny",
+    "base",
+    "small",
+    "medium",
+    "large-v3",
+    "large-v3-turbo",
+    "distil-large-v3",
+    "crisperwhisper-turbo",
+    "cohere-transcribe-2-nano",
+    "cohere-transcribe-2",
+    "cohere-transcribe-2-8bit",
+    "cohere-transcribe-2-mlx",
+]
+
+# User-editable LiveConfig fields persisted across app restarts.
+_PERSISTED_TRANSCRIPTION_KEYS = (
+    "model",
+    "language",
+    "device",
+    "vad_filter",
+    "chunk_length_s",
+    "step_s",
+    "write_audio_wav",
+)
 
 
 class LiveWhisperTranscriptionAppMixin:
@@ -77,6 +90,10 @@ class LiveWhisperTranscriptionAppMixin:
         self.whisper_live_transcript_path = None
         self.transcription_active = False
         self.transcription_config = None
+        self._transcription_loading = False
+        self._transcription_cancel_requested = False
+        self._transcription_start_thread: Optional[threading.Thread] = None
+        self._pending_transcriber = None
 
 
     def setup_LiveWhisperTranscriptionAppMixin(self):
@@ -96,16 +113,13 @@ class LiveWhisperTranscriptionAppMixin:
         self.transcription_status_label.grid(row=0, column=0, sticky=tk.W, padx=(0, 10))
 
         # Transcription buttons
-        self.start_transcription_button = ttk.Button(transcription_frame, text="Start Transcription",
-                                                   command=self.start_live_transcription)
+        self.start_transcription_button = ttk.Button(transcription_frame, text="Start Transcription", command=self.start_live_transcription)
         self.start_transcription_button.grid(row=0, column=1, padx=5)
 
-        self.stop_transcription_button = ttk.Button(transcription_frame, text="Stop Transcription",
-                                                  command=self.stop_live_transcription, state="disabled")
+        self.stop_transcription_button = ttk.Button(transcription_frame, text="Stop Transcription", command=self.stop_live_transcription, state="disabled")
         self.stop_transcription_button.grid(row=0, column=2, padx=5)
 
-        self.transcription_settings_button = ttk.Button(transcription_frame, text="Settings",
-                                                       command=self.show_transcription_settings)
+        self.transcription_settings_button = ttk.Button(transcription_frame, text="Settings", command=self.show_transcription_settings)
         self.transcription_settings_button.grid(row=0, column=3, padx=5)
 
         # Audio device selection
@@ -162,24 +176,9 @@ class LiveWhisperTranscriptionAppMixin:
             self.outlets['WhisperLiveLogger'] = pylsl.StreamOutlet(info)
             print("WhisperLiveLogger LSL outlet created successfully")
 
-            # # Update LSL status label safely
-            # try:
-            #     if not self._shutting_down:
-            #         self.lsl_status_label.config(text="LSL Status: Connected", foreground="green")
-            # except tk.TclError:
-            #     pass  # GUI is being destroyed
-
-            # # Setup inlet for recording our own stream (with delay to allow outlet to be discovered)
-            # self.root.after(1000, self.setup_recording_inlet)
-
         except Exception as e:
             print(f"Error creating WhisperLiveLogger LSL outlet: {e}")
             self.outlets['WhisperLiveLogger'] = None
-            # try:
-            #     if not self._shutting_down:
-            #         self.lsl_status_label.config(text=f"LSL Status: Error - {str(e)}", foreground="red")
-            # except tk.TclError:
-            #     pass  # GUI is being destroyed
             
             raise
 
@@ -187,17 +186,94 @@ class LiveWhisperTranscriptionAppMixin:
     #                           Live Transcription Methods                         #
     # ---------------------------------------------------------------------------- #
 
+    def get_transcription_settings_path(self) -> Path:
+        """JSON file used to remember Transcription Settings across restarts."""
+        return Path("transcription_settings.json")
+
+    def transcription_settings_to_dict(self) -> Dict[str, Any]:
+        """Serialize user-editable live transcription fields."""
+        cfg = self.transcription_config
+        if cfg is None:
+            return {}
+        return {
+            "model": cfg.model,
+            "language": cfg.language,
+            "device": cfg.device,
+            "vad_filter": bool(cfg.vad_filter),
+            "chunk_length_s": float(cfg.chunk_length_s),
+            "step_s": float(cfg.step_s),
+            "write_audio_wav": bool(cfg.write_audio_wav),
+        }
+
+    def apply_transcription_settings_dict(self, data: Dict[str, Any]) -> None:
+        """Apply a previously saved settings dict onto ``transcription_config``."""
+        cfg = self.transcription_config
+        if cfg is None or not data:
+            return
+        if "model" in data and data["model"]:
+            cfg.model = str(data["model"]).strip()
+        if "language" in data:
+            lang = data["language"]
+            cfg.language = (str(lang).strip() or None) if lang is not None else None
+        if "device" in data:
+            dev = data["device"]
+            if dev is None or str(dev).strip().lower() in ("", "auto"):
+                cfg.device = None
+            else:
+                cfg.device = str(dev).strip()
+        if "vad_filter" in data:
+            cfg.vad_filter = bool(data["vad_filter"])
+        if "chunk_length_s" in data:
+            try:
+                cfg.chunk_length_s = float(data["chunk_length_s"])
+            except (TypeError, ValueError):
+                pass
+        if "step_s" in data:
+            try:
+                cfg.step_s = float(data["step_s"])
+            except (TypeError, ValueError):
+                pass
+        if "write_audio_wav" in data:
+            cfg.write_audio_wav = bool(data["write_audio_wav"])
+
+    def load_transcription_settings(self) -> Dict[str, Any]:
+        """Load persisted transcription settings; missing file returns {}."""
+        path = self.get_transcription_settings_path()
+        if not path.exists():
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            return {k: data[k] for k in _PERSISTED_TRANSCRIPTION_KEYS if k in data}
+        except Exception as e:
+            print(f"Error loading transcription settings: {e}")
+            return {}
+
+    def save_transcription_settings(self) -> None:
+        """Persist current Transcription Settings to disk."""
+        if self.transcription_config is None:
+            return
+        path = self.get_transcription_settings_path()
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self.transcription_settings_to_dict(), f, indent=2)
+        except Exception as e:
+            print(f"Error saving transcription settings: {e}")
+
     def setup_transcription_config(self):
         """Setup default transcription configuration
 
         captures: whisper_live_transcripts_dir
 
         """
+        _, LiveConfig = _import_live_transcription()
         self.transcription_config = LiveConfig(
-            model="medium",  # Good balance of speed and accuracy
-            device=None,  # Auto-detect: LiveTranscriber prefers CUDA when available, falls back to CPU
+            model="large-v3",
+            device="cuda",
             compute_type=None,  # Auto-detect: float16 on CUDA, int8 on CPU
-            language='en',  # Auto-detect
+            language='en',
             beam_size=1,
             vad_filter=True,
             chunk_length_s=15.0,
@@ -205,7 +281,7 @@ class LiveWhisperTranscriptionAppMixin:
             sample_rate=16000,
             channels=1,
             dtype="float32",
-            output_dir=whisper_live_transcripts_dir,
+            output_dir=get_whisper_live_transcripts_dir(),
             session_name=None,
             write_audio_wav=True,
             lsl=False,  # We'll handle LSL ourselves
@@ -213,8 +289,17 @@ class LiveWhisperTranscriptionAppMixin:
             word_timestamps=True,
             no_speech_threshold=0.6,
             logprob_threshold=-1.0,
-            temperature=0.0
+            temperature=0.0,
+            # hotwords / initial_prompt / emission_corrector: inject from the app
+            # (e.g. PhoLog domain_vocabulary) — no domain defaults in this package.
         )
+        saved = self.load_transcription_settings()
+        if saved:
+            self.apply_transcription_settings_dict(saved)
+            print(
+                f"Loaded transcription settings: model={self.transcription_config.model!r}, "
+                f"device={self.transcription_config.device!r}"
+            )
 
 
     @property
@@ -243,85 +328,223 @@ class LiveWhisperTranscriptionAppMixin:
             return []
 
 
-    def start_live_transcription(self):
+    def _set_transcription_ui_loading(self):
+        def _update():
+            if getattr(self, '_shutting_down', False):
+                return
+            try:
+                self.transcription_status_label.config(text="Loading transcription model...", foreground="orange")
+                self.start_transcription_button.config(state="disabled")
+                self.stop_transcription_button.config(state="disabled")
+                self.transcription_settings_button.config(state="disabled")
+            except tk.TclError:
+                pass
+        self.root.after(0, _update)
+
+
+    def _apply_transcription_started_ui(self, session_name: str):
+        if getattr(self, '_shutting_down', False):
+            return
+        try:
+            self.transcription_status_label.config(text="Transcribing...", foreground="green")
+            self.start_transcription_button.config(state="disabled")
+            self.stop_transcription_button.config(state="normal")
+            self.transcription_settings_button.config(state="disabled")
+        except tk.TclError:
+            pass
+        self.update_log_display("Live transcription started", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        print(f"Live transcription started with session: {session_name}")
+
+
+    def _apply_transcription_start_failed_ui(self, error: Exception, silent: bool):
+        if getattr(self, '_shutting_down', False):
+            return
+        try:
+            self.transcription_status_label.config(text="Not Transcribing", foreground="red")
+            self.start_transcription_button.config(state="normal")
+            self.stop_transcription_button.config(state="disabled")
+            self.transcription_settings_button.config(state="normal")
+        except tk.TclError:
+            pass
+        if not silent:
+            messagebox.showerror("Error", f"Failed to start live transcription: {str(error)}")
+
+
+    def _push_whisper_lsl_message(self, message: str):
+        """Push a transcribed text segment to the WhisperLiveLogger outlet, falling back to TextLogger."""
+        whisper_outlet = None
+        try:
+            whisper_outlet = (self.outlets or {}).get('WhisperLiveLogger')
+        except Exception:
+            whisper_outlet = None
+        if whisper_outlet is not None:
+            try:
+                whisper_outlet.push_sample([message])
+                return
+            except Exception as e:
+                print(f"Error pushing WhisperLiveLogger sample: {e}")
+        # Fallback: route through TextLogger via send_lsl_message
+        try:
+            self.send_lsl_message(message)
+        except Exception as e:
+            print(f"Error sending fallback LSL message: {e}")
+
+
+    def _make_custom_emit(self, original_emit):
+        """Build a thread-safe emit callback. Runs on the inference thread; marshals UI/LSL to the main thread."""
+        def custom_emit(segments):
+            try:
+                logger.info(f".custom_emit(segments_count={len(segments)})")
+            except Exception:
+                pass
+            # Snapshot text fragments so the main-thread closure doesn't depend on segment lifetimes
+            texts = [seg.get("text", "").strip() for seg in segments]
+            texts = [t for t in texts if t]
+            if texts:
+                def _ui_update():
+                    if getattr(self, '_shutting_down', False):
+                        return
+                    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    for text in texts:
+                        self._push_whisper_lsl_message(text)
+                        try:
+                            self.update_log_display(f"[TRANSCRIBED] {text}", timestamp)
+                        except Exception as e:
+                            print(f"Error updating log display from emit: {e}")
+                try:
+                    self.root.after(0, _ui_update)
+                except Exception as e:
+                    print(f"Error scheduling emit UI update: {e}")
+            # File logging stays on the inference thread
+            try:
+                original_emit(segments)
+            except Exception as e:
+                print(f"Error in original whisper emit: {e}")
+        return custom_emit
+
+
+    def _start_live_transcription_worker(self, silent: bool, session_name: str, mic_device):
+        """Background-thread worker that loads the Whisper model only. Mic capture is started later on the main thread."""
+        try:
+            LiveTranscriber, _ = _import_live_transcription()
+            logger.info(".start_live_transcription() loading model in background thread")
+            transcriber = LiveTranscriber(self.transcription_config)
+            logger.info("\t created live transcriber instance.")
+
+            self._pending_transcriber = transcriber
+            self.root.after(0, lambda: self._complete_transcription_start(transcriber, session_name, silent))
+        except Exception as e:
+            logger.error(f".start_live_transcription() model load error: {e}")
+            print(f"Error loading transcription model: {e}")
+            import traceback
+            traceback.print_exc()
+            self.root.after(0, lambda err=e: self._finalize_transcription_start_failure(err, silent))
+
+
+    def _complete_transcription_start(self, transcriber, session_name: str, silent: bool):
+        """Main-thread completion: wire emit, start sounddevice, update UI."""
+        # User cancelled (Stop pressed) or app is shutting down while the model loaded
+        if self._transcription_cancel_requested or getattr(self, '_shutting_down', False):
+            logger.info("Transcription start cancelled before mic could open; discarding loaded model.")
+            try:
+                transcriber.stop()
+            except Exception:
+                pass
+            self._pending_transcriber = None
+            self._transcription_cancel_requested = False
+            self._transcription_loading = False
+            self._transcription_start_thread = None
+            self._apply_transcription_start_failed_ui(RuntimeError("cancelled"), silent=True)
+            return
+
+        try:
+            original_emit = transcriber._emit
+            transcriber._emit = self._make_custom_emit(original_emit)
+            transcriber.start()
+            logger.info("\t started live transcription (mic + inference loop running).")
+
+            self.live_transcriber = transcriber
+            self.transcription_active = True
+            self._pending_transcriber = None
+            self._apply_transcription_started_ui(session_name)
+        except Exception as e:
+            logger.error(f".start_live_transcription() mic start error: {e}")
+            print(f"Error starting transcription mic: {e}")
+            import traceback
+            traceback.print_exc()
+            try:
+                transcriber.stop()
+            except Exception:
+                pass
+            self._pending_transcriber = None
+            self._apply_transcription_start_failed_ui(e, silent)
+        finally:
+            self._transcription_loading = False
+            self._transcription_cancel_requested = False
+            self._transcription_start_thread = None
+
+
+    def _finalize_transcription_start_failure(self, error: Exception, silent: bool):
+        """Main-thread cleanup after a background-load failure."""
+        self._pending_transcriber = None
+        self._transcription_loading = False
+        self._transcription_cancel_requested = False
+        self._transcription_start_thread = None
+        self._apply_transcription_start_failed_ui(error, silent)
+
+
+    def start_live_transcription(self, silent: bool = False):
         """Start live audio transcription"""
         if not AUDIO_AVAILABLE:
-            messagebox.showerror("Error", "Audio libraries not available. Please install sounddevice and soundfile.")
+            msg = "Audio libraries not available. Please install sounddevice and soundfile."
+            if silent:
+                print(f"start_live_transcription(): {msg}")
+            else:
+                messagebox.showerror("Error", msg)
             return
 
         logger.info(f".start_live_transcription()  hit")
 
-        if self.transcription_active:
+        if self.transcription_active or self._transcription_loading:
             return
 
-        try:
-            # Setup configuration if not already done
-            if not self.transcription_config:
-                self.setup_transcription_config()
+        if not self.transcription_config:
+            self.setup_transcription_config()
 
-            # Set session name with timestamp
-            session_name = datetime.now().strftime("%Y%m%d_%H%M%S")
-            self.transcription_config.session_name = session_name
+        session_name = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.transcription_config.session_name = session_name
 
-            # Set selected audio device
-            selected_device = self.audio_device_var.get()
-            if selected_device != "Default":
-                # Extract device index from the selection
-                device_index = int(selected_device.split(":")[0])
-                self.transcription_config.mic_device = device_index
+        selected_device = self.audio_device_var.get()
+        if selected_device != "Default":
+            device_index = int(selected_device.split(":")[0])
+            self.transcription_config.mic_device = device_index
+        else:
+            self.transcription_config.mic_device = None
 
-            # Create transcriber instance
-            self.live_transcriber = LiveTranscriber(self.transcription_config)
-            logger.info(f"\t created live transcriber instance.")
-
-            # Override the _emit method to send to our LSL stream
-            original_emit = self.live_transcriber._emit
-            def custom_emit(segments):
-                # Send to our LSL outlet
-                logger.info(f".custom_emit(segments={segments})  hit")
-                for seg in segments:
-                    text = seg.get("text", "").strip()
-                    if text:
-                        self.send_lsl_message(text)
-                        # Update GUI display
-                        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        self.update_log_display(f"[TRANSCRIBED] {text}", timestamp)
-
-                # Also call original emit for file logging
-                original_emit(segments)
-
-            self.live_transcriber._emit = custom_emit
-
-            # Start transcription
-            self.live_transcriber.start()
-            logger.info(f"\t started live transcription.")
-            
-            self.transcription_active = True
-
-            # Update GUI
-            try:
-                if not self._shutting_down:
-                    self.transcription_status_label.config(text="Transcribing...", foreground="green")
-                    self.start_transcription_button.config(state="disabled")
-                    self.stop_transcription_button.config(state="normal")
-                    self.transcription_settings_button.config(state="disabled")
-            except tk.TclError:
-                pass
-
-            self.update_log_display("Live transcription started", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-            print(f"Live transcription started with session: {session_name}")
-
-        except Exception as e:
-            logger.error(f".start_live_transcription()  error: {e}")
-            messagebox.showerror("Error", f"Failed to start live transcription: {str(e)}")
-            print(f"Error starting transcription: {e}")
-            import traceback
-            traceback.print_exc()
+        self._transcription_loading = True
+        self._transcription_cancel_requested = False
+        self._set_transcription_ui_loading()
+        self._transcription_start_thread = threading.Thread(target=self._start_live_transcription_worker, args=(silent, session_name, self.transcription_config.mic_device), daemon=True)
+        self._transcription_start_thread.start()
 
 
     def stop_live_transcription(self):
-        """Stop live audio transcription"""
+        """Stop live audio transcription. Also cancels an in-progress model load."""
         logger.info(f".stop_live_transcription()  hit")
+
+        # Case 1: model is still loading on the background thread
+        if self._transcription_loading and not self.transcription_active:
+            logger.info("stop requested while model is still loading; will cancel on completion")
+            self._transcription_cancel_requested = True
+            # Reflect intent immediately in the UI; the worker will finalize cleanup
+            try:
+                if not self._shutting_down:
+                    self.transcription_status_label.config(text="Cancelling...", foreground="red")
+                    self.stop_transcription_button.config(state="disabled")
+            except tk.TclError:
+                pass
+            return
+
         if not self.transcription_active:
             return
 
@@ -352,10 +575,9 @@ class LiveWhisperTranscriptionAppMixin:
     def auto_start_live_transcription(self):
         """ tries to start live transcription on startup """
         try:
-            self.start_live_transcription()
+            self.start_live_transcription(silent=True)
         except Exception as e:
             print(f'auto_start_live_transcription(): encountered error {e}.')
-            raise
 
 
 
@@ -366,26 +588,44 @@ class LiveWhisperTranscriptionAppMixin:
 
         settings_window = tk.Toplevel(self.root)
         settings_window.title("Transcription Settings")
-        settings_window.geometry("400x500")
+        settings_window.geometry("420x560")
         settings_window.transient(self.root)
         settings_window.grab_set()
 
         # Center the window
         settings_window.update_idletasks()
-        x = (settings_window.winfo_screenwidth() // 2) - (400 // 2)
-        y = (settings_window.winfo_screenheight() // 2) - (500 // 2)
+        x = (settings_window.winfo_screenwidth() // 2) - (420 // 2)
+        y = (settings_window.winfo_screenheight() // 2) - (560 // 2)
         settings_window.geometry(f"+{x}+{y}")
 
         main_frame = ttk.Frame(settings_window, padding="10")
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        # Model selection
-        ttk.Label(main_frame, text="Whisper Model:").pack(anchor=tk.W, pady=(0, 5))
-        model_var = tk.StringVar(value=self.transcription_config.model)
-        model_combo = ttk.Combobox(main_frame, textvariable=model_var,
-                                  values=["tiny", "base", "small", "medium", "large-v3"],
-                                  state="readonly")
-        model_combo.pack(fill=tk.X, pady=(0, 10))
+        # Model selection (faster-whisper, CrisperWhisper, or Cohere)
+        ttk.Label(main_frame, text="Model:").pack(anchor=tk.W, pady=(0, 5))
+        current_model = self.transcription_config.model or "large-v3"
+        model_values = list(LIVE_MODEL_CHOICES)
+        if current_model not in model_values:
+            model_values = [current_model] + model_values
+        model_var = tk.StringVar(value=current_model)
+        # Editable so custom faster-whisper / HF ids can be typed
+        model_combo = ttk.Combobox(
+            main_frame,
+            textvariable=model_var,
+            values=model_values,
+            state="normal",
+        )
+        model_combo.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(
+            main_frame,
+            text=(
+                "Live mic: faster-whisper (tiny…large-v3-turbo), "
+                "crisperwhisper-turbo, or Cohere Transcribe 2 / Nano. "
+                "Crisper/Cohere load heavier weights; first start may take longer."
+            ),
+            font=("TkDefaultFont", 8),
+            wraplength=390,
+        ).pack(anchor=tk.W, pady=(0, 10))
 
         # Language selection
         ttk.Label(main_frame, text="Language (leave empty for auto-detect):").pack(anchor=tk.W, pady=(0, 5))
@@ -396,47 +636,44 @@ class LiveWhisperTranscriptionAppMixin:
         # Device selection
         ttk.Label(main_frame, text="Processing Device:").pack(anchor=tk.W, pady=(0, 5))
         device_var = tk.StringVar(value=self.transcription_config.device or "auto")
-        device_combo = ttk.Combobox(main_frame, textvariable=device_var,
-                                   values=["auto", "cpu", "cuda"], state="readonly")
+        device_combo = ttk.Combobox(main_frame, textvariable=device_var, values=["auto", "cpu", "cuda"], state="readonly")
         device_combo.pack(fill=tk.X, pady=(0, 2))
         ttk.Label(main_frame, text="Auto uses CUDA when available, otherwise CPU.", font=("TkDefaultFont", 8)).pack(anchor=tk.W, pady=(0, 10))
 
         # VAD filter
         vad_var = tk.BooleanVar(value=self.transcription_config.vad_filter)
-        ttk.Checkbutton(main_frame, text="Enable Voice Activity Detection (VAD)",
-                       variable=vad_var).pack(anchor=tk.W, pady=(0, 10))
+        ttk.Checkbutton(main_frame, text="Enable Voice Activity Detection (VAD)", variable=vad_var).pack(anchor=tk.W, pady=(0, 10))
 
         # Chunk length
         ttk.Label(main_frame, text="Chunk Length (seconds):").pack(anchor=tk.W, pady=(0, 5))
         chunk_var = tk.DoubleVar(value=self.transcription_config.chunk_length_s)
-        chunk_spin = ttk.Spinbox(main_frame, from_=5.0, to=30.0, increment=1.0,
-                                textvariable=chunk_var, format="%.1f")
+        chunk_spin = ttk.Spinbox(main_frame, from_=5.0, to=30.0, increment=1.0, textvariable=chunk_var, format="%.1f")
         chunk_spin.pack(fill=tk.X, pady=(0, 10))
 
         # Step size
         ttk.Label(main_frame, text="Step Size (seconds):").pack(anchor=tk.W, pady=(0, 5))
         step_var = tk.DoubleVar(value=self.transcription_config.step_s)
-        step_spin = ttk.Spinbox(main_frame, from_=0.5, to=10.0, increment=0.5,
-                               textvariable=step_var, format="%.1f")
+        step_spin = ttk.Spinbox(main_frame, from_=0.5, to=10.0, increment=0.5, textvariable=step_var, format="%.1f")
         step_spin.pack(fill=tk.X, pady=(0, 10))
 
         # Save audio
         save_audio_var = tk.BooleanVar(value=self.transcription_config.write_audio_wav)
-        ttk.Checkbutton(main_frame, text="Save audio to WAV file",
-                       variable=save_audio_var).pack(anchor=tk.W, pady=(0, 10))
+        ttk.Checkbutton(main_frame, text="Save audio to WAV file", variable=save_audio_var).pack(anchor=tk.W, pady=(0, 10))
 
         # Buttons
         button_frame = ttk.Frame(main_frame)
         button_frame.pack(fill=tk.X, pady=(20, 0))
 
         def save_settings():
-            self.transcription_config.model = model_var.get()
+            chosen = (model_var.get() or "").strip()
+            self.transcription_config.model = chosen or "large-v3"
             self.transcription_config.language = language_var.get() or None
             self.transcription_config.device = device_var.get() if device_var.get() != "auto" else None
             self.transcription_config.vad_filter = vad_var.get()
             self.transcription_config.chunk_length_s = chunk_var.get()
             self.transcription_config.step_s = step_var.get()
             self.transcription_config.write_audio_wav = save_audio_var.get()
+            self.save_transcription_settings()
             settings_window.destroy()
 
         ttk.Button(button_frame, text="Save", command=save_settings).pack(side=tk.RIGHT, padx=(5, 0))
@@ -456,4 +693,3 @@ class LiveWhisperTranscriptionAppMixin:
         # Set to default if current selection is not in the list
         if self.audio_device_var.get() not in device_list:
             self.audio_device_var.set("Default")
-

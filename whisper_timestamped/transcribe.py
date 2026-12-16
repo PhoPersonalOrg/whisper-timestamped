@@ -38,6 +38,7 @@ import copy
 import re
 import shutil
 import json
+import inspect
 
 # Constant variables
 from whisper.utils import format_timestamp
@@ -102,6 +103,12 @@ def transcribe_timestamped(
     trust_whisper_timestamps=TRUST_WHISPER_TIMESTAMP_BY_DEFAULT,
     naive_approach=False,
 
+    # Backend selection (None = infer from model object / default openai-whisper)
+    backend=None,
+    crisper_mode="verbatim",
+    crisper_runtime="auto",
+    cohere_transcript_mode="verbatim",
+
     # Other Whisper options
     temperature=0.0 if USE_EFFICIENT_BY_DEFAULT else (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
     best_of=None,
@@ -114,9 +121,15 @@ def transcribe_timestamped(
     fp16=None,
     condition_on_previous_text=True,
     initial_prompt=None,
+    hotwords=None,
+    result_corrector=None,
     suppress_tokens="-1",
     sample_len=None,
     verbose=False,
+    avoid_empty_speech=True,
+    vad_min_speech_duration=0.1,
+    vad_min_silence_duration=1,
+    vad_dilatation=0.5,
 ):
     """
     Transcribe an audio file using Whisper
@@ -214,6 +227,18 @@ def transcribe_timestamped(
         Whether to display the text being decoded to the console. If True, displays all the details,
         If False, displays minimal details. If None, does not display anything
 
+    avoid_empty_speech: bool
+        Whether to avoid empty speech segments (i.e. segments with no speech detected).
+
+    vad_min_speech_duration: float
+        Minimum duration of a speech segment, in seconds. If a speech segment is shorter than this, it will be removed.
+
+    vad_min_silence_duration: float
+        Minimum duration of a silence segment, in seconds. If a silence segment is shorter than this, it will be removed.
+
+    vad_dilatation: float
+        Dilatation factor for the speech segments. If a speech segment is shorter than this, it will be removed.
+
     Returns
     -------
     A dictionary containing the resulting text ("text") and segment-level details ("segments"), and
@@ -223,6 +248,154 @@ def transcribe_timestamped(
     if seed is not None:
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
+
+    from whisper_timestamped.crisper_backend import (
+        is_crisper_model,
+        load_crisper_model,
+        transcribe_crisper,
+    )
+    from whisper_timestamped.cohere_backend import (
+        apply_vad_time_offset,
+        is_cohere_model,
+        is_cohere_model_name,
+        load_cohere_model,
+        transcribe_cohere,
+    )
+    from whisper_timestamped.mlx_cohere_backend import (
+        is_mlx_backend,
+        is_mlx_cohere_model,
+        is_mlx_cohere_model_name,
+        load_mlx_cohere_model,
+        transcribe_mlx_cohere,
+    )
+
+    # Resolve string model names (default remains openai-whisper)
+    if isinstance(model, str):
+        load_backend = backend or DEFAULT_BACKEND
+        # Auto-select MLX before transformers Cohere (distinct aliases / nativ-community ids)
+        if load_backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_mlx_cohere_model_name(model):
+            load_backend = "mlx"
+        # Auto-select Cohere when the model id/alias is a Cohere Transcribe 2 name
+        elif load_backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_cohere_model_name(model):
+            load_backend = "cohere"
+        if load_backend == "crisperwhisper":
+            model = load_crisper_model(
+                model, crisper_runtime=crisper_runtime
+            )
+        elif is_mlx_backend(load_backend):
+            model = load_mlx_cohere_model(model)
+        elif load_backend in ("cohere", "cohere-transcribe"):
+            model = load_cohere_model(model)
+        else:
+            model = load_model(
+                model, backend=load_backend, crisper_runtime=crisper_runtime
+            )
+
+    # Opt-in CrisperWhisper path: skip openai-whisper DTW alignment
+    if is_crisper_model(model):
+        vad = check_vad_method(vad)
+        convert_timestamps = None
+        vad_segments = None
+        if vad is not None:
+            audio = get_audio_tensor(audio)
+            audio, vad_segments, convert_timestamps = remove_non_speech(
+                audio,
+                method=vad,
+                sample_rate=SAMPLE_RATE,
+                plot=plot_word_alignment,
+                avoid_empty_speech=True,
+            )
+        transcription = transcribe_crisper(
+            model,
+            audio,
+            language=language,
+            crisper_mode=crisper_mode,
+            remove_punctuation_from_words=remove_punctuation_from_words,
+            verbose=verbose,
+            hotwords=hotwords,
+        )
+        if result_corrector is not None:
+            transcription = result_corrector(transcription)
+        if convert_timestamps is not None:
+            for segment in transcription["segments"]:
+                for word in segment.get("words", []):
+                    word["start"], word["end"] = convert_timestamps(
+                        word["start"], word["end"]
+                    )
+                if segment.get("words"):
+                    segment["start"] = segment["words"][0]["start"]
+                    segment["end"] = segment["words"][-1]["end"]
+                else:
+                    segment["start"], segment["end"] = convert_timestamps(
+                        segment["start"], segment["end"]
+                    )
+        if vad_segments is not None:
+            transcription["speech_activity"] = [
+                {"start": s, "end": e} for (s, e) in vad_segments
+            ]
+        return transcription
+
+    # Opt-in Cohere Transcribe 2 path: native 10 ms word timestamps
+    if is_cohere_model(model):
+        vad = check_vad_method(vad)
+        convert_timestamps = None
+        vad_segments = None
+        if vad is not None:
+            audio = get_audio_tensor(audio)
+            audio, vad_segments, convert_timestamps = remove_non_speech(
+                audio,
+                method=vad,
+                sample_rate=SAMPLE_RATE,
+                plot=plot_word_alignment,
+                avoid_empty_speech=True,
+            )
+        transcription = transcribe_cohere(
+            model,
+            audio,
+            language=language,
+            transcript_mode=cohere_transcript_mode,
+            remove_punctuation_from_words=remove_punctuation_from_words,
+            verbose=verbose,
+        )
+        if result_corrector is not None:
+            transcription = result_corrector(transcription)
+        transcription = apply_vad_time_offset(transcription, convert_timestamps)
+        if vad_segments is not None:
+            transcription["speech_activity"] = [
+                {"start": s, "end": e} for (s, e) in vad_segments
+            ]
+        return transcription
+
+    # Opt-in MLX Cohere Transcribe 2 path (Apple Silicon / mlx-audio)
+    if is_mlx_cohere_model(model):
+        vad = check_vad_method(vad)
+        convert_timestamps = None
+        vad_segments = None
+        if vad is not None:
+            audio = get_audio_tensor(audio)
+            audio, vad_segments, convert_timestamps = remove_non_speech(
+                audio,
+                method=vad,
+                sample_rate=SAMPLE_RATE,
+                plot=plot_word_alignment,
+                avoid_empty_speech=True,
+            )
+        transcription = transcribe_mlx_cohere(
+            model,
+            audio,
+            language=language,
+            transcript_mode=cohere_transcript_mode,
+            remove_punctuation_from_words=remove_punctuation_from_words,
+            verbose=verbose,
+        )
+        if result_corrector is not None:
+            transcription = result_corrector(transcription)
+        transcription = apply_vad_time_offset(transcription, convert_timestamps)
+        if vad_segments is not None:
+            transcription["speech_activity"] = [
+                {"start": s, "end": e} for (s, e) in vad_segments
+            ]
+        return transcription
 
     # Check input options
     assert refine_whisper_precision >= 0 and refine_whisper_precision / AUDIO_TIME_PER_TOKEN == round(refine_whisper_precision / AUDIO_TIME_PER_TOKEN), f"refine_whisper_precision must be a positive multiple of {AUDIO_TIME_PER_TOKEN}"
@@ -246,8 +419,6 @@ def transcribe_timestamped(
 
     # Input options
     vad = check_vad_method(vad)
-    if isinstance(model, str):
-        model = load_model(model)
     if fp16 is None:
         fp16 = model.device != torch.device("cpu")
 
@@ -293,7 +464,15 @@ def transcribe_timestamped(
 
     if vad is not None:
         audio = get_audio_tensor(audio)
-        audio, vad_segments, convert_timestamps = remove_non_speech(audio, method=vad, sample_rate=SAMPLE_RATE, plot=plot_word_alignment, avoid_empty_speech=True)
+        audio, vad_segments, convert_timestamps = remove_non_speech(audio,
+                                                                    method=vad,
+                                                                    sample_rate=SAMPLE_RATE,
+                                                                    plot=plot_word_alignment,
+                                                                    avoid_empty_speech=avoid_empty_speech,
+                                                                    min_speech_duration=vad_min_speech_duration,
+                                                                    min_silence_duration=vad_min_silence_duration,
+                                                                    dilatation=vad_dilatation,
+                                                                    )
     else:
         vad_segments = None
     
@@ -1913,8 +2092,48 @@ def check_vad_method(method, with_version=False):
         return check_vad_method(method, with_version=with_version)
     return method
 
+
+def _is_usable_silero_hub_dir(path):
+    """True if ``path`` is a real torch.hub Silero checkout (has hubconf.py)."""
+    return os.path.isdir(path) and os.path.isfile(os.path.join(path, "hubconf.py"))
+
+
+def _sanitize_silero_hub_cache(repo_or_dir_master):
+    """Repair leftover v3 folder-hack state that breaks torch.hub on Windows.
+
+    A failed folder-hack cleanup can leave ``snakers4_silero-vad_master`` as a
+    broken symlink while the real checkout sits at ``*.tmp``.  ``os.path.exists``
+    then returns False, so we re-download and hit FileExistsError when renaming
+    onto the still-present symlink entry.
+    """
+    tmp = repo_or_dir_master + ".tmp"
+    master_lexists = os.path.lexists(repo_or_dir_master)
+    master_exists = os.path.exists(repo_or_dir_master)
+    is_link = master_lexists and os.path.islink(repo_or_dir_master)
+    tmp_is_real_dir = os.path.isdir(tmp) and not os.path.islink(tmp)
+
+    if tmp_is_real_dir and (is_link or not master_exists):
+        if master_lexists:
+            os.unlink(repo_or_dir_master)
+        shutil.move(tmp, repo_or_dir_master)
+        return
+
+    if is_link and not master_exists:
+        os.unlink(repo_or_dir_master)
+
+
 _silero_vad_model = {}
+_silero_get_speech_ts = None
 _has_onnx = None
+
+
+def _try_load_silero_from_package(onnx):
+    """Load default Silero via the installed ``silero-vad`` package (no torch.hub)."""
+    from silero_vad import load_silero_vad, get_speech_timestamps
+
+    return load_silero_vad(onnx=onnx), get_speech_timestamps
+
+
 def get_vad_segments(audio,
     sample_rate=SAMPLE_RATE,
     output_sample=False,
@@ -1968,49 +2187,80 @@ def get_vad_segments(audio,
             else:
                 onnx=False
 
-            # Choose silero version because of problems with version 4, see  https://github.com/linto-ai/whisper-timestamped/issues/74
-            torch_home = os.environ.get('TORCH_HOME', '~/.cache/torch')
-            repo_or_dir_master = os.path.expanduser(torch_home + "/hub/snakers4_silero-vad_master")
-            repo_or_dir_specific = os.path.expanduser(torch_home + f"/hub/snakers4_silero-vad_{version}") if version else repo_or_dir_master
-            repo_or_dir = repo_or_dir_specific
-            tmp_folder = None
-            def apply_folder_hack():
-                nonlocal tmp_folder
-                if os.path.exists(repo_or_dir_master):
-                    tmp_folder = repo_or_dir_master + ".tmp"
-                    shutil.move(repo_or_dir_master, tmp_folder)
-                # Make a symlink to the v3.1 model, otherwise it fails
-                input_exists = os.path.exists(repo_or_dir_specific)
-                if not input_exists:
-                    # Make dummy file for the symlink to work
-                    os.makedirs(repo_or_dir_specific, exist_ok=True)
-                os.symlink(repo_or_dir_specific, repo_or_dir_master)
-                if not input_exists:
-                    shutil.rmtree(repo_or_dir_specific)
+            # Default (unversioned) silero: prefer the already-declared silero-vad
+            # dependency. torch.hub.load with trust_repo="check" prompts y/N and
+            # fails in GUI / non-interactive runs (Torch 2.x trusted_list).
+            if version is None:
+                try:
+                    silero_vad_model, get_speech_ts = _try_load_silero_from_package(onnx)
+                    _silero_vad_model[version] = silero_vad_model
+                    _silero_get_speech_ts = get_speech_ts
+                except Exception as pkg_err:
+                    logger.info(
+                        "silero-vad package load failed (%s); falling back to torch.hub",
+                        pkg_err,
+                    )
 
-            source = "local"
-            if not os.path.exists(repo_or_dir):
-                # Load specific version of silero
-                repo_or_dir = f"snakers4/silero-vad:{version}" if version else "snakers4/silero-vad"
-                source = "github"
-            if need_folder_hack:
-                apply_folder_hack()
-            try:
-                silero_vad_model, utils = torch.hub.load(repo_or_dir=repo_or_dir, model="silero_vad", onnx=onnx, source=source)
-                _silero_vad_model[version] = silero_vad_model
-            except ImportError as err:
-                raise RuntimeError(f"Please install what is needed to use the silero VAD (or use another VAD method)") from err
-            except Exception as err:
-                raise RuntimeError(f"Problem when installing silero with version {version}. Check versions here: https://github.com/snakers4/silero-vad/wiki/Version-history-and-Available-Models") from err
-            finally:
+            if _silero_vad_model.get(version) is None:
+                # Choose silero version because of problems with version 4, see  https://github.com/linto-ai/whisper-timestamped/issues/74
+                torch_home = os.environ.get('TORCH_HOME', '~/.cache/torch')
+                repo_or_dir_master = os.path.expanduser(torch_home + "/hub/snakers4_silero-vad_master")
+                repo_or_dir_specific = os.path.expanduser(torch_home + f"/hub/snakers4_silero-vad_{version}") if version else repo_or_dir_master
+                repo_or_dir = repo_or_dir_specific
+                _sanitize_silero_hub_cache(repo_or_dir_master)
+                tmp_folder = None
+                def apply_folder_hack():
+                    nonlocal tmp_folder
+                    if os.path.lexists(repo_or_dir_master):
+                        tmp_folder = repo_or_dir_master + ".tmp"
+                        if os.path.lexists(tmp_folder):
+                            if os.path.islink(tmp_folder) or os.path.isfile(tmp_folder):
+                                os.unlink(tmp_folder)
+                            else:
+                                shutil.rmtree(tmp_folder)
+                        shutil.move(repo_or_dir_master, tmp_folder)
+                    # Make a symlink to the v3.1 model, otherwise it fails
+                    input_exists = os.path.exists(repo_or_dir_specific)
+                    if not input_exists:
+                        # Make dummy file for the symlink to work
+                        os.makedirs(repo_or_dir_specific, exist_ok=True)
+                    os.symlink(repo_or_dir_specific, repo_or_dir_master)
+                    if not input_exists:
+                        shutil.rmtree(repo_or_dir_specific)
+
+                source = "local"
+                if not _is_usable_silero_hub_dir(repo_or_dir):
+                    # Load specific version of silero
+                    repo_or_dir = f"snakers4/silero-vad:{version}" if version else "snakers4/silero-vad"
+                    source = "github"
                 if need_folder_hack:
-                    if os.path.exists(repo_or_dir_master):
-                        os.remove(repo_or_dir_master)
-                    if tmp_folder:
-                        shutil.move(tmp_folder, repo_or_dir_master)
-            assert os.path.isdir(repo_or_dir_specific), f"Unexpected situation: missing {repo_or_dir_specific}"
-
-            _silero_get_speech_ts = utils[0]
+                    apply_folder_hack()
+                try:
+                    # trust_repo=True avoids interactive y/N prompt when the repo
+                    # is not yet on Torch Hub's trusted_list (GUI / batch runs).
+                    hub_kwargs = {}
+                    if "trust_repo" in inspect.signature(torch.hub.load).parameters:
+                        hub_kwargs["trust_repo"] = True
+                    silero_vad_model, utils = torch.hub.load(
+                        repo_or_dir=repo_or_dir,
+                        model="silero_vad",
+                        onnx=onnx,
+                        source=source,
+                        **hub_kwargs,
+                    )
+                    _silero_vad_model[version] = silero_vad_model
+                    _silero_get_speech_ts = utils[0]
+                except ImportError as err:
+                    raise RuntimeError(f"Please install what is needed to use the silero VAD (or use another VAD method)") from err
+                except Exception as err:
+                    raise RuntimeError(f"Problem when installing silero with version {version}. Check versions here: https://github.com/snakers4/silero-vad/wiki/Version-history-and-Available-Models") from err
+                finally:
+                    if need_folder_hack:
+                        if os.path.lexists(repo_or_dir_master) and os.path.islink(repo_or_dir_master):
+                            os.unlink(repo_or_dir_master)
+                        if tmp_folder and os.path.isdir(tmp_folder) and not os.path.lexists(repo_or_dir_master):
+                            shutil.move(tmp_folder, repo_or_dir_master)
+                assert os.path.isdir(repo_or_dir_specific), f"Unexpected situation: missing {repo_or_dir_specific}"
 
         # Cheap normalization of the volume
         audio = audio / max(0.1, audio.abs().max())
@@ -2408,6 +2658,7 @@ def load_model(
     backend: str = DEFAULT_BACKEND,
     download_root: str = None,
     in_memory: bool = False,
+    crisper_runtime: str = "auto",
 ):
     """
     Load a model from the given name or path.
@@ -2424,12 +2675,48 @@ def load_model(
     device : str or torch.device, optional
         Device to use. If None, use CUDA if there is a GPU available, otherwise CPU.
     backend : str, optional
-        Backend to use. Either "transformers" or "openai-whisper".
+        Backend to use. One of "openai-whisper" (default), "transformers",
+        "crisperwhisper" (vendored CrisperWhisper; CT2 on Linux when available),
+        "cohere" / "cohere-transcribe" (Cohere Transcribe 2 / Nano via transformers),
+        or "mlx" / "mlx-cohere" / "mlx-audio" (Cohere via mlx-audio on Apple Silicon).
+        When ``name`` is an MLX alias (e.g. ``cohere-transcribe-2-8bit``) or a
+        Cohere alias (e.g. ``cohere-transcribe-2``) and backend is the default
+        openai-whisper, the matching backend is selected automatically.
     download_root : str, optional
         Root folder to download the model to. If None, use the default download root (typically: ~/.cache)
     in_memory : bool, optional
         Whether to preload the model weights into host memory.
+    crisper_runtime : str, optional
+        For backend="crisperwhisper": "auto" (CT2 fork if present, else transformers),
+        "ct2", or "transformers".
     """
+    from whisper_timestamped.cohere_backend import (
+        is_cohere_model_name,
+        load_cohere_model,
+    )
+    from whisper_timestamped.mlx_cohere_backend import (
+        is_mlx_backend,
+        is_mlx_cohere_model_name,
+        load_mlx_cohere_model,
+    )
+
+    if backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_mlx_cohere_model_name(name):
+        backend = "mlx"
+    elif backend in (None, DEFAULT_BACKEND, "openai", "openai-whisper") and is_cohere_model_name(name):
+        backend = "cohere"
+
+    if backend == "crisperwhisper":
+        from whisper_timestamped.crisper_backend import load_crisper_model
+        return load_crisper_model(
+            name, device=device, crisper_runtime=crisper_runtime
+        )
+
+    if is_mlx_backend(backend):
+        return load_mlx_cohere_model(name, device=device, download_root=download_root)
+
+    if backend in ("cohere", "cohere-transcribe"):
+        return load_cohere_model(name, device=device, download_root=download_root)
+
     if backend == "transformers":
         try:
             import transformers
@@ -3007,10 +3294,13 @@ def cli():
                         version=f'{__version__} -- Whisper {whisper.__version__} in {os.path.realpath(os.path.dirname(whisper.__file__))}')
 
     parser.add_argument('audio', help="audio file(s) to transcribe", nargs='+')
-    parser.add_argument('--model', help=f"name of the Whisper model to use. Examples: {', '.join(whisper.available_models())}", default="small")
+    parser.add_argument('--model', help=f"name of the Whisper model to use. Examples: {', '.join(whisper.available_models())}, Cohere aliases cohere-transcribe-2 / cohere-transcribe-2-nano, or MLX aliases cohere-transcribe-2-8bit / cohere-transcribe-2-mlx", default="small")
     parser.add_argument("--model_dir", default=None, help="the path to save model files; uses ~/.cache/whisper by default", type=str)
     parser.add_argument("--device", default=get_default_device(), help="device to use for PyTorch inference")
-    parser.add_argument("--backend", default=DEFAULT_BACKEND, help="Which backend to use", choices=["openai-whisper", "transformers"], type=str)
+    parser.add_argument("--backend", default=DEFAULT_BACKEND, help="Which backend to use", choices=["openai-whisper", "transformers", "crisperwhisper", "cohere", "cohere-transcribe", "mlx", "mlx-cohere", "mlx-audio"], type=str)
+    parser.add_argument("--crisper_mode", default="verbatim", help="CrisperWhisper transcription mode (backend=crisperwhisper only)", choices=["verbatim", "intended"], type=str)
+    parser.add_argument("--crisper_runtime", default="auto", help="CrisperWhisper inference runtime: auto (CT2 on Linux/WSL if fork installed, else transformers), ct2, or transformers", choices=["auto", "ct2", "transformers"], type=str)
+    parser.add_argument("--transcript-mode", "--cohere_transcript_mode", dest="cohere_transcript_mode", default="verbatim", help="Cohere / MLX Transcribe 2 mode (backend=cohere or mlx): verbatim keeps fillers; clean removes them", choices=["verbatim", "clean"], type=str)
     parser.add_argument("--output_dir", "-o", default=None, help="directory to save the outputs", type=str)
     valid_formats = ["txt", "vtt", "srt", "tsv", "csv", "json"]
     def str2output_formats(string):
@@ -3105,8 +3395,15 @@ def cli():
 
     output_format = args.pop("output_format")
     backend = args.pop("backend")
+    crisper_runtime = args.pop("crisper_runtime")
 
-    model = load_model(model, device=device, download_root=model_dir, backend=backend)
+    model = load_model(
+        model,
+        device=device,
+        download_root=model_dir,
+        backend=backend,
+        crisper_runtime=crisper_runtime,
+    )
 
     plot_word_alignment = args.pop("plot")
 
@@ -3199,6 +3496,24 @@ def filtered_keys(result, keys = [
     if isinstance(result, float):
         return round(result, 2)
     return result
+
+
+# ``import whisper_timestamped as whisper`` exposes this file as
+# ``whisper.transcribe`` (the submodule). Make that module object callable so
+# ``whisper.transcribe(...)`` still invokes ``transcribe_timestamped`` after
+# ``from whisper_timestamped.transcribe import ...`` has bound the submodule.
+import types as _types
+
+
+class _CallableTranscribeModule(_types.ModuleType):
+    def __call__(self, *args, **kwargs):
+        return transcribe_timestamped(*args, **kwargs)
+
+
+_this = sys.modules[__name__]
+if not isinstance(_this, _CallableTranscribeModule):
+    _this.__class__ = _CallableTranscribeModule
+## END make whisper.transcribe module callable....
 
 
 if __name__ == "__main__":

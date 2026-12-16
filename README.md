@@ -170,6 +170,89 @@ model = whisper.load_model("NbAiLab/whisper-large-v2-nob", device="cpu")
 # ...
 ```
 
+### Optional CrisperWhisper backend
+
+For higher-quality verbatim (or intended) transcription with precise word timings,
+an optional **CrisperWhisper 2.0** mode is available. Inference code is vendored
+under `whisper_timestamped/crisperwhisper` (MIT). Model weights are separate and
+released by Nyra under a [non-commercial research license](https://huggingface.co/nyralabs/CrisperWhisper2.0_large/blob/main/LICENSE.md);
+commercial use of the weights requires a commercial license from Nyra.
+
+Default `openai-whisper` behavior is unchanged. Enable the mode explicitly:
+
+```python
+import whisper_timestamped as whisper
+
+model = whisper.load_model("small", backend="crisperwhisper", device="cpu")
+result = whisper.transcribe(model, "AUDIO.wav", language="en", crisper_mode="verbatim")
+# result shape matches the usual {text, language, segments[].words[]} schema
+```
+
+Or on the CLI:
+
+```bash
+whisper_timestamped AUDIO.wav --backend crisperwhisper --model small --crisper_mode verbatim
+```
+
+Shorthand model names for this backend: `small`, `medium`, `turbo`, `large`, and
+the corresponding `*_pro` variants (or a full HuggingFace id / local path).
+Stock Whisper sizes such as `tiny` / `large-v2` are rejected with a clear error.
+
+**Runtime (`--crisper_runtime` / `crisper_runtime=`):**
+- `auto` (default): use CTranslate2 when the CrisperWhisper CT2 fork is installed, else transformers.
+- `transformers`: PyTorch path (Windows-safe fallback).
+- `ct2`: force CTranslate2 + speculative decoding (Linux/WSL2 only).
+
+On **Windows**, `auto` selects transformers (no CT2 fork wheels). On **Linux/WSL2**, install the fast path with:
+
+```bash
+uv sync --extra crisper_ct2
+```
+
+Do **not** combine `crisper_ct2` with the `live` extra in the same environment — `faster-whisper` installs upstream `ctranslate2`, which clobbers the fork. First CT2 load converts weights once into `~/.cache/crisperwhisper/`.
+
+### Optional Cohere Transcribe 2 backend
+
+Local [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) / [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) support uses Hugging Face `transformers` (`AutoProcessor` + `AutoModelForSpeechSeq2Seq`) with native **10 ms** word timestamps. Requires **Python 3.11+** and `transformers` from GitHub `main` until the next PyPI release:
+
+```bash
+uv sync --extra cohere
+# or: pip install "transformers[torch,audio] @ git+https://github.com/huggingface/transformers"
+```
+
+```python
+import whisper_timestamped as whisper
+
+model = whisper.load_model("cohere-transcribe-2", backend="cohere", device="cuda")
+# or: "cohere-transcribe-2-nano" / "CohereLabs/cohere-transcribe-2.0"
+result = whisper.transcribe(
+    model, "AUDIO.wav", language="en", cohere_transcript_mode="verbatim", vad="silero"
+)
+# result shape matches {text, language, segments[].words[{text, start, end}]}
+```
+
+CLI (model alias alone also auto-selects the Cohere backend):
+
+```bash
+whisper_timestamped AUDIO.wav --model cohere-transcribe-2 --cohere_transcript_mode clean
+whisper_timestamped AUDIO.wav --model cohere-transcribe-2-nano --backend cohere
+```
+
+`cohere_transcript_mode`: `verbatim` (default, keeps fillers) or `clean`. Pass `language=None` for automatic language detection. Silero/Auditok VAD chunking is supported; word times are offset back to the original timeline.
+
+### Optional MLX Cohere Transcribe 2 backend (Apple Silicon)
+
+On macOS Apple Silicon, quantized [nativ-community Cohere Transcribe 2](https://huggingface.co/nativ-community/cohere-transcribe-2.0-8bit) ports run via [`mlx-audio`](https://github.com/Neywa-Labs/mlx-audio):
+
+```bash
+uv sync --extra mlx
+whisper_timestamped --model cohere-transcribe-2-8bit audio.wav
+# or: --model nativ-community/cohere-transcribe-2.0-8bit --backend mlx
+# transcript mode: --transcript-mode clean   (alias of --cohere_transcript_mode)
+```
+
+Aliases `cohere-transcribe-2-8bit` / `cohere-transcribe-2-mlx` resolve to `nativ-community/cohere-transcribe-2.0-8bit`. Any `nativ-community/cohere-transcribe-2.0*` id (4/5/6-bit, bf16, nano) also works. Requires `darwin` + `arm64`. Other platforms keep using the transformers Cohere extra above.
+
 ### Command line
 
 You can also use `whisper_timestamped` on the command line, similarly to `whisper`. See help with:
@@ -536,7 +619,10 @@ Load a Whisper model from a given name or path.
   Device to use. If None, use CUDA if available, otherwise CPU.
 
 - `backend`: str, default "openai-whisper"
-  Backend to use. Either "transformers" or "openai-whisper".
+  Backend to use. One of `"openai-whisper"`, `"transformers"`,
+  `"crisperwhisper"` (vendored CrisperWhisper), or `"cohere"` /
+  `"cohere-transcribe"` (Cohere Transcribe 2 / Nano). Cohere aliases such as
+  `cohere-transcribe-2` auto-select this backend when the default is used.
 
 - `download_root`: str, optional (default: None)
   Root folder to download the model to. If None, use the default download root.
