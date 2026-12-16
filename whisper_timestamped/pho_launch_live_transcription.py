@@ -97,6 +97,7 @@ class LiveWhisperLoggerApp(LiveWhisperTranscriptionAppMixin, EasyTimeSyncParsing
         self.recording = False
         self.recording_thread = None
         self.inlet = None
+        self.outlets = {}
         self.recorded_data = []
         self.recording_start_time = None
 

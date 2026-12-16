@@ -140,6 +140,7 @@ desktop.ini
 .pseudo-folders*.json
 .specstory
 **.cursorindexingignore*
-filelists/reprocess_non_cohere_queue.csv
+
+# uv-deps-switcher
+**/templating/uv_deps_switcher/backups
 scripts/m4a_file_list.csv
-templating/uv_deps_switcher/backups/pyproject.toml.bak

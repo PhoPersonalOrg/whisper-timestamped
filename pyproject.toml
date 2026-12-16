@@ -1,9 +1,9 @@
 [project]
 name = "whisper-timestamped"
-version = "0.2.5"
+version = "0.4.1"
 description = "Multi-lingual Automatic Speech Recognition (ASR) based on Whisper models, with accurate word timestamps, access to language detection confidence, several options for Voice Activity Detection (VAD), and more."
 readme = "README.md"
-requires-python = ">=3.10,<3.11"
+requires-python = ">=3.11,<3.13"
 license = {text = "MIT"}
 authors = [
     {name = "Jeronymous"},
@@ -14,7 +14,10 @@ dependencies = [
     "auditok>=0.3.0",
     "cython",
     "dtw-python",
-    "faster-whisper>=1.2.0",
+    # Windows only in core: on Linux/WSL, faster-whisper pulls upstream
+    # ctranslate2 which clobbers ctranslate2-crisperwhisper (crisper_ct2 extra).
+    # Linux live users: uv sync --extra live
+    "faster-whisper>=1.2.0; sys_platform == 'win32'",
     "huggingface-hub[hf-xet]>=0.33.4",
     "ipykernel>=6.30.0",
     "keyboard>=0.13.5",
@@ -31,7 +34,6 @@ dependencies = [
     "pylsl>=1.17.6",
     "pystray>=0.19.5",
     "pyxdf>=1.17.0",
-    "realtimestt>=0.1.7",
     "scipy>=1.15.3",
     "setuptools>=80.9.0,<81",
     "silero-vad>=6.0.0",
@@ -45,7 +47,11 @@ dependencies = [
     # "torchvision>=0.22.1; platform_system != 'Darwin' or platform_machine != 'x86_64'",
     # "torchvision>=0.15.0,<0.16.0; platform_system == 'Darwin' and platform_machine == 'x86_64'",
     "transformers>=4.53.2",
+    "soxr>=0.3",
+    "accelerate>=0.26",
+    "soundfile>=0.12.1",
     "wheel>=0.45.1",
+    "pytest>=9.1.1",
 ]
 
 [project.optional-dependencies]
@@ -53,10 +59,28 @@ dev = [
     "matplotlib>=3.10.3",
     "transformers>=4.53.2",
 ]
+gui = [
+    "PyQt6>=6.6.0",
+    "psutil>=5.9.0",
+    "sounddevice>=0.4.6",
+    "watchdog>=4.0.0",
+]
 live = [
     "faster-whisper>=1.0.0",
     "sounddevice>=0.4.6",
     "soundfile>=0.12.1",
+]
+# CrisperWhisper CTranslate2 fork (Linux/WSL2 only). Do not combine with
+# the `live` extra in the same env — upstream ctranslate2 clobbers the fork.
+# WSL2 batch: uv sync --extra crisper_ct2
+crisper_ct2 = [
+    "ctranslate2-crisperwhisper>=4.7.1.post3,<5; sys_platform == 'linux'",
+    "nvidia-cublas-cu12; sys_platform == 'linux'",
+]
+# RealtimeSTT pulls webrtcvad, which often fails to compile on Windows.
+# Install only when using whisper_timestamped.pho_launch_live_transcription.
+realtimestt = [
+    "realtimestt>=0.1.7",
 ]
 watch = [
     "watchdog>=4.0.0",
@@ -71,6 +95,19 @@ vad_silero = [
 vad_auditok = [
     "auditok",
 ]
+# Cohere Transcribe 2 / Nano: needs transformers main until the next PyPI release
+# (Python 3.11+). Install with: uv sync --extra cohere
+cohere = [
+    "transformers[torch,audio] @ git+https://github.com/huggingface/transformers.git",
+]
+# Apple Silicon MLX Cohere Transcribe 2 (nativ-community quantized ports).
+# Install with: uv sync --extra mlx
+# Git pin for mlx-audio lives in [tool.uv.sources] (PEP 508 rejects URL+marker
+# in the same optional-dep string under setuptools validation).
+mlx = [
+    "mlx==0.32.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx-audio; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 test = [
     "jsonschema",
 ]
@@ -84,6 +121,7 @@ full = [
     # "torchaudio>=2.0.0,<2.1.0; platform_system == 'Darwin' and platform_machine == 'x86_64'",
     "transformers>=4.53.2",
     "faster-whisper>=1.0.0",
+    "psutil>=5.9.0",
     "sounddevice>=0.4.6",
     "soundfile>=0.12.1",
     "watchdog>=4.0.0",
@@ -94,23 +132,32 @@ whisper_timestamped = "whisper_timestamped.transcribe:cli"
 whisper_timestamped_make_subtitles = "whisper_timestamped.make_subtitles:cli"
 whisper_timestamped_live = "whisper_timestamped.live:cli"
 whisper_timestamped_watch = "whisper_timestamped.watcher:cli"
+whisper_timestamped_gui = "whisper_timestamped.gui_cli:cli"
 
 [build-system]
 requires = ["setuptools>=45", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
+where = ["."]
+include = ["whisper_timestamped*"]
 exclude = ["tests*"]
 
 [tool.setuptools.package-data]
-"*" = ["*"]
+"whisper_timestamped" = ["*"]
+"whisper_timestamped.crisperwhisper" = ["py.typed", "LICENSE"]
+"whisper_timestamped.crisperwhisper.longform" = ["*"]
 
 [tool.uv]
 package = true
 
 [tool.uv.sources]
+# Cohere Transcribe 2 needs transformers from GitHub main (until the next PyPI
+# release). That pin lives in the `cohere` optional-dependency direct URL so
+# these pytorch-cu130 / pytorch-cpu indexes stay unchanged for torch*.
 openai-whisper = { git = "https://github.com/openai/whisper.git" }
-phopylslhelper = { path = "../PhoPyLSLhelper", editable = true }
+phopylslhelper = { git = "https://github.com/PhoPersonalOrg/phopylslhelper.git", rev='develop' }
+mlx-audio = { git = "https://github.com/Neywa-Labs/mlx-audio.git", rev = "972abd575e6ac0e52026c4ced37bca1624ca50c7", marker = "sys_platform == 'darwin' and platform_machine == 'arm64'" }
 torch = [
   { index = "pytorch-cu130", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
