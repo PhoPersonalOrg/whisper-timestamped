@@ -111,6 +111,11 @@ mlx = [
 test = [
     "jsonschema",
 ]
+mcp = [
+    "mcp>=1.12,<2",
+    "PyQt6>=6.6.0",
+    "psutil>=5.9.0",
+]
 # Updated extras that match your current dependencies
 full = [
     "matplotlib>=3.10.3",
@@ -133,6 +138,7 @@ whisper_timestamped_make_subtitles = "whisper_timestamped.make_subtitles:cli"
 whisper_timestamped_live = "whisper_timestamped.live:cli"
 whisper_timestamped_watch = "whisper_timestamped.watcher:cli"
 whisper_timestamped_gui = "whisper_timestamped.gui_cli:cli"
+whisper-timestamped-mcp = "whisper_timestamped.mcp_server.server:main"
 
 [build-system]
 requires = ["setuptools>=45", "wheel"]
