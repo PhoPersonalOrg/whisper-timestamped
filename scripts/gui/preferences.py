@@ -215,6 +215,7 @@ def load_prefs() -> Dict[str, Any]:
         "scan_format_id": str(s.value("scan/format_id", "") or ""),
         "scan_timezone": str(s.value("scan/timezone", "") or ""),
         "scan_csv_path": str(s.value("scan/csv_path", "") or ""),
+        "scan_max_workers": s.value("scan/max_workers", ""),
         "loaded_csvs": _load_loaded_csvs(s),
         "sources": _load_sources(s),
         "config_last_path": str(s.value("config/last_path", "") or ""),
@@ -258,6 +259,7 @@ def save_prefs(prefs: Dict[str, Any]) -> None:
     s.setValue("scan/format_id", str(prefs.get("scan_format_id", "") or ""))
     s.setValue("scan/timezone", str(prefs.get("scan_timezone", "") or ""))
     s.setValue("scan/csv_path", str(prefs.get("scan_csv_path", "") or ""))
+    s.setValue("scan/max_workers", str(prefs.get("scan_max_workers", "") or ""))
     s.setValue("browse/load_csv_dir", str(prefs.get("browse_load_csv_dir", "") or ""))
     s.setValue(
         "transcribe/output_dir",

@@ -36,11 +36,14 @@ pub struct LaunchOptions {
 }
 
 pub fn run(opts: LaunchOptions) -> Result<(), String> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../icon/app_icon_1024.png"))
+        .expect("embedded icon/app_icon_1024.png is a valid PNG");
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Transcript Browser")
             .with_inner_size([1560.0, 940.0])
-            .with_min_inner_size([900.0, 500.0]),
+            .with_min_inner_size([900.0, 500.0])
+            .with_icon(Arc::new(icon)),
         ..Default::default()
     };
     eframe::run_native(

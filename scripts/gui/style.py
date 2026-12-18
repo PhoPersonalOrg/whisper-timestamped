@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QFont, QIcon, QPainter, QPalette, QColor, QPixmap
 from PyQt6.QtCore import Qt
@@ -419,7 +422,19 @@ def apply_dark_theme(app: QApplication) -> None:
 
 
 def app_icon() -> QIcon:
-    """Simple drawn icon used for the window and system tray."""
+    """Application icon used for the window and system tray."""
+    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent.parent))
+    icon_path = base_dir / "icon" / "app_icon_1024.png"
+    if icon_path.is_file():
+        src = QPixmap(str(icon_path))
+        if not src.isNull():
+            icon = QIcon()
+            for size in (16, 24, 32, 48, 64, 128, 256):
+                icon.addPixmap(src.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            ## END for size in (16, 24, 32, 48, 64, 128, 256)...
+
+            return icon
+
     pix = QPixmap(64, 64)
     pix.fill(QColor("#1e1e2e"))
     painter = QPainter(pix)

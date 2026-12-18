@@ -40,6 +40,7 @@ import ctypes
 import json
 import subprocess
 import sys
+import threading
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +73,8 @@ AUDIO_EXTENSIONS = (".m4a", ".caf")
 
 # Windows FILETIME: 100-ns intervals since 1601-01-01; Unix epoch offset.
 _EPOCH_AS_FILETIME = 116444736000000000
+_FILETIME_TICKS_PER_SECOND = 10_000_000
+_FILE_READ_ATTRIBUTES = 0x80
 _FILE_WRITE_ATTRIBUTES = 0x100
 _FILE_SHARE_READ = 0x1
 _FILE_SHARE_WRITE = 0x2
@@ -79,6 +82,10 @@ _FILE_SHARE_DELETE = 0x4
 _OPEN_EXISTING = 3
 _FILE_ATTRIBUTE_NORMAL = 0x80
 _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+
+class ScanCancelled(Exception):
+    """Raised when a scan is aborted before the filelist CSV is written."""
 
 
 def resolve_audio_path(
@@ -111,6 +118,11 @@ def probe_format_metadata(
 
     Either field may be None if missing or unparseable; never raises for that.
     """
+    probe_kwargs: dict = {"text": True}
+    if sys.platform == "win32":
+        probe_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    ## END if win32....
+
     try:
         out = subprocess.check_output(
             [
@@ -122,7 +134,7 @@ def probe_format_metadata(
                 "-show_format",
                 str(path),
             ],
-            text=True,
+            **probe_kwargs,
         )
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         print(f"  ! ffprobe failed for {path.name}: {exc}")
@@ -192,6 +204,8 @@ def set_windows_creation_time(path: Path, utc_dt: datetime) -> None:
     """
     Set Windows Explorer "Date created" (Creation Time); leave atime/mtime alone.
 
+    Skips ``SetFileTime`` when the file's creation time already matches *utc_dt*
+    within one second, so a rescan does not rewrite timestamps or wake watchers.
     Raises OSError on failure. Only supported on win32.
     """
     if sys.platform != "win32":
@@ -201,7 +215,7 @@ def set_windows_creation_time(path: Path, utc_dt: datetime) -> None:
     creation = _datetime_to_filetime(utc_dt)
     handle = kernel32.CreateFileW(
         str(path),
-        _FILE_WRITE_ATTRIBUTES,
+        _FILE_READ_ATTRIBUTES | _FILE_WRITE_ATTRIBUTES,
         _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE,
         None,
         _OPEN_EXISTING,
@@ -212,6 +226,15 @@ def set_windows_creation_time(path: Path, utc_dt: datetime) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
     try:
+        existing = wintypes.FILETIME()
+        if kernel32.GetFileTime(handle, ctypes.byref(existing), None, None):
+            target = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+            current = (int(existing.dwHighDateTime) << 32) | int(existing.dwLowDateTime)
+            if abs(target - current) <= _FILETIME_TICKS_PER_SECOND:
+                return
+            ## END if already matches....
+        ## END if GetFileTime....
+
         ok = kernel32.SetFileTime(handle, ctypes.byref(creation), None, None)
         if not ok:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -514,14 +537,21 @@ def extract_for_csv(
     tz_name: str,
     move_duplicates: bool = False,
     fmt: Optional[RecordingsFormat] = None,
+    *,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[int, int, int, int, int, int, int, int, int, int, int, int]:
     """
     Probe each row, set Windows creation time when present, write CSV columns.
+
+    When *cancel_event* is set, raises ``ScanCancelled`` before writing so a
+    partial probe is not persisted.
 
     Returns
     (probed, creation_ok, duration_ok, missing_file, ffprobe_fail,
      fs_set_ok, fs_set_fail, dup_groups, dup_rows, moved, skipped, fail).
     """
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScanCancelled("scan cancelled")
     if fmt is None:
         fmt = detect_format(audio_dir) or get_format("ios_whisper_app")
     ## END if fmt is None....
@@ -539,6 +569,8 @@ def extract_for_csv(
     fs_set_fail = 0
 
     for _, row in df.iterrows():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelled("scan cancelled")
         path = resolve_audio_path(row, audio_dir)
         if path is None:
             name = row.get("name", "?")
@@ -601,6 +633,9 @@ def extract_for_csv(
             durations_hms.append("")
         ## END if duration_sec....
     ## END for _, row in df.iterrows()....
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScanCancelled("scan cancelled")
 
     df[COL_CREATION] = creations
     df[COL_DURATION_SEC] = durations_sec

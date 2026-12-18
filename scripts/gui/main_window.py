@@ -59,7 +59,7 @@ from scripts.gui.dialogs import (
 )
 from scripts.gui.settings_dialog import SettingsDialog, alt_held
 from scripts.gui.sources_dialog import SourcesDialog
-from scripts.gui.folder_watch import FolderWatchWorker
+from scripts.gui.folder_watch import FolderWatchWorker, path_under_roots
 from scripts.gui.discover_worker import DiscoverTranscriptsWorker
 from scripts.gui.idle import (
     DEFAULT_IDLE_SECONDS,
@@ -78,7 +78,11 @@ from scripts.gui.preferences import (
     load_prefs,
     save_prefs,
 )
-from scripts.gui.scan_worker import ScanWorker
+from scripts.gui.scan_worker import (
+    DEFAULT_MAX_PARALLEL_SCANS,
+    MergeFilelistsWorker,
+    ScanWorker,
+)
 from scripts.gui.status_delegate import NameProgressDelegate
 from scripts.gui.table_model import (
     COLUMN_HEADERS,
@@ -86,7 +90,6 @@ from scripts.gui.table_model import (
     RecordingFilterProxy,
     RecordingTableModel,
     dedupe_filelist_rows,
-    merge_source_csvs,
     order_df_indices_newest_first,
 )
 from whisper_timestamped.app_config import (
@@ -170,8 +173,19 @@ class MainWindow(QMainWindow):
         self._prefetch_worker: Optional[WaveformPrefetchWorker] = None
         self._waveform_source: Optional[Path] = None
         self._player_position: float = 0.0
-        self._scan_worker: Optional[ScanWorker] = None
+        self._active_scan_workers: Dict[str, ScanWorker] = {}
+        self._active_scan_csv_keys: Dict[str, str] = {}
         self._scan_queue: List[str] = []
+        self._scan_batch_total: int = 0
+        self._scan_batch_done: int = 0
+        self._scan_batch_errors: List[str] = []
+        self._scan_batch_active: bool = False
+        self._scan_closing: bool = False
+        self._suppressed_scan_roots: List[Path] = []
+        self._last_scanned_csv_name: str = ""
+        self._merge_worker: Optional[MergeFilelistsWorker] = None
+        self._merge_generation: int = 0
+        self._merge_status: Dict[int, str] = {}
         self._transcribe_worker: Optional[TranscribeWorker] = None
         self._discover_worker: Optional[DiscoverTranscriptsWorker] = None
         self._discovery_dirty: bool = False
@@ -246,10 +260,10 @@ class MainWindow(QMainWindow):
         edit_sources = QAction("Edit Sources…", self)
         edit_sources.triggered.connect(self._on_edit_sources)
         file_menu.addAction(edit_sources)
-        scan_all = QAction("Scan All Sources", self)
-        scan_all.setShortcut(QKeySequence("Ctrl+Shift+R"))
-        scan_all.triggered.connect(self._on_scan_all_sources)
-        file_menu.addAction(scan_all)
+        self._scan_all_action = QAction("Scan All Sources", self)
+        self._scan_all_action.setShortcut(QKeySequence("Ctrl+Shift+R"))
+        self._scan_all_action.triggered.connect(self._on_scan_all_sources)
+        file_menu.addAction(self._scan_all_action)
 
         settings_menu = menu.addMenu("Settings")
         settings_action = QAction("Settings…", self)
@@ -266,15 +280,15 @@ class MainWindow(QMainWindow):
         self.addToolBar(toolbar)
 
         # Scan button
-        scan_btn = QPushButton("⟳ Scan Audio Dir")
-        scan_btn.setObjectName("accentButton")
-        scan_btn.clicked.connect(self._on_scan_clicked)
-        toolbar.addWidget(scan_btn)
+        self._scan_btn = QPushButton("⟳ Scan Audio Dir")
+        self._scan_btn.setObjectName("accentButton")
+        self._scan_btn.clicked.connect(self._on_scan_clicked)
+        toolbar.addWidget(self._scan_btn)
 
-        scan_all_btn = QPushButton("⟳ Scan All")
-        scan_all_btn.setToolTip("Scan every enabled source in the current config")
-        scan_all_btn.clicked.connect(self._on_scan_all_sources)
-        toolbar.addWidget(scan_all_btn)
+        self._scan_all_btn = QPushButton("⟳ Scan All")
+        self._scan_all_btn.setToolTip("Scan every enabled source in the current config")
+        self._scan_all_btn.clicked.connect(self._on_scan_all_sources)
+        toolbar.addWidget(self._scan_all_btn)
 
         open_cfg_btn = QPushButton("📄 Open Config")
         open_cfg_btn.clicked.connect(self._on_open_config)
@@ -824,9 +838,13 @@ class MainWindow(QMainWindow):
         self._watch_worker.start()
 
     def _on_watch_status(self, message: str) -> None:
-        if self._transcribe_worker is None or not self._transcribe_worker.isRunning():
+        scanning = self._scan_batch_active or bool(self._active_scan_workers)
+        transcribing = (
+            self._transcribe_worker is not None and self._transcribe_worker.isRunning()
+        )
+        if not scanning and not transcribing:
             self._status_label.setText(message)
-        ## END if not transcribing....
+        ## END if status label is free....
 
         self._update_tray_tooltip(watch_status=message)
 
@@ -902,6 +920,8 @@ class MainWindow(QMainWindow):
 
     def _on_watch_file_ready(self, format_id: str, path_str: str) -> None:
         path = Path(path_str)
+        if path_under_roots(path, self._suppressed_scan_roots):
+            return
         df_index = self._upsert_watched_recording(format_id, path)
         if df_index is None:
             return
@@ -1045,12 +1065,17 @@ class MainWindow(QMainWindow):
             idle_for=last_input_idle_seconds(),
         ):
             self._update_tray_tooltip()
-            if self._transcribe_worker is None or not self._transcribe_worker.isRunning():
+            scanning = self._scan_batch_active or bool(self._active_scan_workers)
+            transcribing = (
+                self._transcribe_worker is not None
+                and self._transcribe_worker.isRunning()
+            )
+            if not scanning and not transcribing:
                 n = len(self._auto_queue)
                 self._status_label.setText(
                     f"Auto-transcribe waiting until idle ({n} queued)…"
                 )
-            ## END if not currently transcribing....
+            ## END if status label is free....
 
             return
         ## END if not should_start_auto....
@@ -1189,7 +1214,57 @@ class MainWindow(QMainWindow):
 
     # ── Toolbar Actions ──────────────────────────────────────────────────────
 
+    def _scans_busy(self) -> bool:
+        return bool(self._active_scan_workers or self._scan_queue)
+
+
+    def _scan_max_workers(self) -> int:
+        raw = self._prefs.get("scan_max_workers", DEFAULT_MAX_PARALLEL_SCANS)
+        try:
+            count = int(raw)
+        except (TypeError, ValueError):
+            count = DEFAULT_MAX_PARALLEL_SCANS
+        return max(1, min(8, count))
+
+
+    def _set_scan_controls_enabled(self, enabled: bool) -> None:
+        self._scan_btn.setEnabled(enabled)
+        self._scan_all_btn.setEnabled(enabled)
+        self._scan_all_action.setEnabled(enabled)
+
+
+    def _assign_source_csv_path(self, spec: SourceSpec) -> Path:
+        tz = spec.resolved_timezone(self._prefs.get("scan_timezone") or DEFAULT_TIMEZONE)
+        csv_path = Path(spec.csv_path) if spec.csv_path else default_csv_path_for_source(spec, default_tz=tz)
+        spec.csv_path = str(csv_path)
+        return csv_path
+
+
+    def _sync_scan_suppression(self) -> None:
+        """Drop watcher events for directories that are currently being scanned."""
+        roots: List[Path] = []
+        for sid in self._active_scan_workers:
+            spec = self._sources.get(sid)
+            if spec is not None and (spec.audio_dir or "").strip():
+                roots.append(Path(spec.audio_dir))
+            ## END if spec has audio_dir....
+        ## END for sid in self._active_scan_workers....
+
+        self._suppressed_scan_roots = roots
+        if self._watch_worker is not None:
+            self._watch_worker.set_suppressed_roots(roots)
+
+
+    def _release_scan_worker(self, source_id: str) -> None:
+        self._active_scan_workers.pop(source_id, None)
+        self._active_scan_csv_keys.pop(source_id, None)
+        self._sync_scan_suppression()
+
+
     def _on_scan_clicked(self) -> None:
+        if self._scans_busy():
+            QMessageBox.information(self, "Scan", "A scan is already in progress.")
+            return
         dlg = ScanConfigDialog(
             self,
             initial_audio_dir=self._prefs.get("scan_audio_dir", ""),
@@ -1237,34 +1312,34 @@ class MainWindow(QMainWindow):
             spec.csv_path = str(csv_path)
         self._mark_config_dirty()
         self._save_prefs()
-
-        self._scan_queue = []
-        self._start_scan_worker(spec)
+        self._begin_scan_batch([spec.id])
 
 
-    def _start_scan_worker(self, spec: SourceSpec) -> None:
+    def _begin_scan_batch(self, source_ids: List[str]) -> None:
+        self._stop_transcript_discovery()
+        self._scan_batch_active = True
+        self._scan_batch_total = len(source_ids)
+        self._scan_batch_done = 0
+        self._scan_batch_errors = []
+        self._last_scanned_csv_name = ""
+        self._scan_queue = list(source_ids)
+        self._set_scan_controls_enabled(False)
+        self._status_label.setText(f"Scanning 0/{len(source_ids)} (0 active)…")
+        self._drain_scan_queue()
+
+
+    def _start_scan_worker(self, spec: SourceSpec) -> Optional[str]:
+        """Start one directory scan. Return an error message, or None if started."""
         try:
             fmt = get_format(spec.format_id)
         except KeyError:
-            self._on_scan_error(f"Unknown format: {spec.format_id}")
-            self._drain_scan_queue()
-            return
+            return f"Unknown format: {spec.format_id}"
         audio_dir = Path(spec.audio_dir)
-        if not audio_dir.is_dir():
-            self._on_scan_error(f"Directory does not exist: {audio_dir}")
-            self._drain_scan_queue()
-            return
         tz = spec.resolved_timezone(
             self._prefs.get("scan_timezone") or DEFAULT_TIMEZONE
         )
-        csv_path = (
-            Path(spec.csv_path)
-            if spec.csv_path
-            else default_csv_path_for_source(spec, default_tz=tz)
-        )
-        spec.csv_path = str(csv_path)
-        self._status_label.setText(f"Scanning {audio_dir.name}…")
-        self._scan_worker = ScanWorker(
+        csv_path = self._assign_source_csv_path(spec)
+        worker = ScanWorker(
             audio_dir,
             fmt,
             tz,
@@ -1272,12 +1347,25 @@ class MainWindow(QMainWindow):
             parent=self,
             source_id=spec.id,
         )
-        self._scan_worker.progress.connect(
-            lambda msg: self._status_label.setText(msg)
+        self._active_scan_workers[spec.id] = worker
+        self._active_scan_csv_keys[spec.id] = normalize_path_key(csv_path)
+        worker.progress.connect(self._on_scan_progress)
+        worker.scan_finished.connect(self._on_scan_finished)
+        worker.scan_error.connect(self._on_scan_error)
+        worker.scan_cancelled.connect(self._on_scan_cancelled)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        self._sync_scan_suppression()
+        return None
+
+
+    def _on_scan_progress(self, msg: str) -> None:
+        if not (self._scan_batch_active or self._active_scan_workers):
+            return
+        active = len(self._active_scan_workers)
+        self._status_label.setText(
+            f"Scanning {self._scan_batch_done}/{self._scan_batch_total} ({active} active): {msg}"
         )
-        self._scan_worker.finished.connect(self._on_scan_finished)
-        self._scan_worker.error.connect(self._on_scan_error)
-        self._scan_worker.start()
 
 
     def _on_scan_finished(self, source_id: str, format_id: str, csv_path: object) -> None:
@@ -1294,40 +1382,88 @@ class MainWindow(QMainWindow):
                 source_id=source_id,
             )
         self._prefs["scan_csv_path"] = str(csv_path)
+        self._last_scanned_csv_name = csv_path.name
         self._mark_config_dirty()
-        self._save_prefs()
-        if self._scan_queue:
-            self._status_label.setText(
-                f"Scan complete — {csv_path.name} ({len(self._scan_queue)} remaining)"
-            )
-            self._drain_scan_queue()
-        else:
-            self._reload_merged_data()
-            self._status_label.setText(f"Scan complete — loaded {csv_path.name}")
+        self._note_scan_done(source_id)
 
 
-    def _on_scan_error(self, msg: str) -> None:
-        self._status_label.setText(f"Scan error: {msg}")
-        QMessageBox.critical(self, "Scan Error", msg)
-        # Continue remaining Scan All queue after an error.
-        if self._scan_queue:
-            self._drain_scan_queue()
+    def _on_scan_error(self, source_id: str, msg: str) -> None:
+        label = f"{source_id}: {msg}" if source_id else msg
+        self._scan_batch_errors.append(label)
+        self._note_scan_done(source_id)
+
+
+    def _on_scan_cancelled(self, source_id: str) -> None:
+        self._note_scan_done(source_id)
+
+
+    def _note_scan_done(self, source_id: str) -> None:
+        self._release_scan_worker(source_id)
+        self._scan_batch_done += 1
+        if self._scan_closing:
+            if not self._active_scan_workers and not self._scan_queue:
+                self._scan_batch_active = False
+                self._set_scan_controls_enabled(True)
+            return
+        self._drain_scan_queue()
 
 
     def _drain_scan_queue(self) -> None:
-        if self._scan_worker is not None and self._scan_worker.isRunning():
+        if self._scan_closing:
             return
-        while self._scan_queue:
+        max_workers = self._scan_max_workers()
+        deferred: List[str] = []
+        while self._scan_queue and len(self._active_scan_workers) < max_workers:
             sid = self._scan_queue.pop(0)
             spec = self._sources.get(sid)
-            if spec is None or not spec.enabled or not spec.audio_dir:
+            if spec is None or not spec.enabled or not (spec.audio_dir or "").strip():
+                self._scan_batch_done += 1
                 continue
-            self._start_scan_worker(spec)
-            return
+            csv_key = normalize_path_key(self._assign_source_csv_path(spec))
+            if csv_key and csv_key in self._active_scan_csv_keys.values():
+                deferred.append(sid)
+                continue
+            err = self._start_scan_worker(spec)
+            if err:
+                self._scan_batch_done += 1
+                self._scan_batch_errors.append(f"{spec.id}: {err}")
+            ## END if err....
         ## END while self._scan_queue....
 
-        self._reload_merged_data()
-        self._status_label.setText("Scan All complete")
+        if deferred:
+            self._scan_queue = deferred + self._scan_queue
+        if not self._active_scan_workers and not self._scan_queue:
+            self._finish_scan_batch()
+
+
+    def _finish_scan_batch(self) -> None:
+        if not self._scan_batch_active or self._scan_closing:
+            return
+        errors = list(self._scan_batch_errors)
+        total = self._scan_batch_total
+        csv_name = self._last_scanned_csv_name
+        self._scan_batch_active = False
+        self._scan_queue = []
+        self._set_scan_controls_enabled(True)
+        self._sync_scan_suppression()
+        self._save_prefs()
+        if total <= 1 and errors:
+            status = f"Scan error: {errors[0]}"
+            QMessageBox.critical(self, "Scan Error", errors[0])
+        elif total <= 1:
+            status = (
+                f"Scan complete — loaded {csv_name}" if csv_name else "Scan complete"
+            )
+        elif errors:
+            status = f"Scan All complete — {len(errors)} error(s)"
+            preview = "\n".join(errors[:12])
+            if len(errors) > 12:
+                preview += "\n…"
+            QMessageBox.warning(self, "Scan All", preview)
+        else:
+            status = "Scan All complete"
+        self._status_label.setText(status)
+        self._reload_merged_data(status_text=status)
 
 
     def _on_load_csv_clicked(self) -> None:
@@ -1366,8 +1502,9 @@ class MainWindow(QMainWindow):
         self._prefs["browse_load_csv_dir"] = str(csv_path.parent)
         self._mark_config_dirty()
         self._save_prefs()
-        self._reload_merged_data()
-        self._status_label.setText(f"Loaded {csv_path.name} as {format_id}")
+        self._reload_merged_data(
+            status_text=f"Loaded {csv_path.name} as {format_id}"
+        )
 
 
     def _infer_format_id(self, csv_path: Path) -> str:
@@ -1422,7 +1559,6 @@ class MainWindow(QMainWindow):
             self._config_dirty = False
         self._save_prefs()
         self._update_window_title()
-        self._reload_merged_data()
         n_csv = sum(
             1
             for s in self._sources.values()
@@ -1433,15 +1569,13 @@ class MainWindow(QMainWindow):
             msg += f", inferred {filled} output dir(s)"
         if warnings:
             msg += f" — {len(warnings)} warning(s)"
-            self._status_label.setText(msg)
             QMessageBox.warning(
                 self,
                 "Config warnings",
                 "\n".join(warnings[:12])
                 + ("\n…" if len(warnings) > 12 else ""),
             )
-        else:
-            self._status_label.setText(msg)
+        self._reload_merged_data(status_text=msg)
 
 
     def _on_open_config(self) -> None:
@@ -1574,12 +1708,13 @@ class MainWindow(QMainWindow):
         self._restart_folder_watch()
         self._mark_config_dirty()
         self._save_prefs()
-        self._reload_merged_data()
-        self._status_label.setText(f"Updated {len(self._sources)} source(s)")
+        self._reload_merged_data(
+            status_text=f"Updated {len(self._sources)} source(s)"
+        )
 
 
     def _on_scan_all_sources(self) -> None:
-        if self._scan_worker is not None and self._scan_worker.isRunning():
+        if self._scans_busy():
             QMessageBox.information(
                 self, "Scan All", "A scan is already in progress."
             )
@@ -1597,9 +1732,7 @@ class MainWindow(QMainWindow):
                 "Use File → Edit Sources… or Scan Audio Dir first.",
             )
             return
-        self._scan_queue = queue
-        self._status_label.setText(f"Scan All: {len(queue)} source(s)…")
-        self._drain_scan_queue()
+        self._begin_scan_batch(queue)
 
 
     def _restart_folder_watch(self) -> None:
@@ -1613,28 +1746,44 @@ class MainWindow(QMainWindow):
 
     def _reload_restored_filelists(self) -> None:
         """Finish deferred startup restore of the last filelist CSVs."""
-        self._reload_merged_data()
         names = ", ".join(
             Path(s.csv_path).name
             for s in self._sources.values()
             if s.csv_path and Path(s.csv_path).is_file()
         )
-        if names:
-            self._status_label.setText(f"Restored {names}")
-        ## END if names....
+        status = f"Restored {names}" if names else ""
+        self._reload_merged_data(status_text=status)
 
 
-    def _reload_merged_data(self) -> None:
-        """Re-merge all loaded CSVs and update the table model."""
+    def _reload_merged_data(self, *, status_text: str = "") -> None:
+        """Re-merge loaded CSVs off the GUI thread, then refresh the table."""
         # Disable Qt sorting around model reset — proxy re-sort on 50k+ rows
         # freezes the UI for minutes via Python lessThan callbacks.
         self._table.setSortingEnabled(False)
-        entries = sources_to_loaded_csv_entries(self._sources, enabled_only=True)
-        df = merge_source_csvs(entries)
-        self._model.set_dataframe(df)
+        entries = list(sources_to_loaded_csv_entries(self._sources, enabled_only=True))
+        self._merge_generation += 1
+        generation = self._merge_generation
+        self._merge_status[generation] = status_text
+        worker = MergeFilelistsWorker(entries, parent=self)
+        self._merge_worker = worker
+        worker.merged.connect(
+            lambda df, g=generation: self._apply_merged_dataframe(g, df)
+        )
+        worker.error.connect(lambda msg, g=generation: self._on_merge_error(g, msg))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+
+    def _apply_merged_dataframe(self, generation: int, df: object) -> None:
+        if generation != self._merge_generation:
+            self._merge_status.pop(generation, None)
+            return
+        status_text = self._merge_status.pop(generation, "")
+        frame = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+        self._table.setSortingEnabled(False)
+        self._model.set_dataframe(frame)
         self._sort_table_by_created_newest_first()
 
-        # Update format filter combo
         current_format = self._format_combo.currentData()
         self._format_combo.blockSignals(True)
         self._format_combo.clear()
@@ -1642,17 +1791,25 @@ class MainWindow(QMainWindow):
         for fid in self._model.format_ids():
             self._format_combo.addItem(fid, fid)
         ## END for fid in self._model.format_ids()...
-        # Restore selection if still valid
         idx = self._format_combo.findData(current_format)
         if idx >= 0:
             self._format_combo.setCurrentIndex(idx)
         self._format_combo.blockSignals(False)
 
         self._auto_size_columns()
-        # Defer disk-heavy follow-ups so the window can appear first.
         QTimer.singleShot(0, self._auto_size_columns)
         QTimer.singleShot(0, self._start_transcript_discovery)
         QTimer.singleShot(0, self._start_waveform_prefetch)
+        if status_text:
+            self._status_label.setText(status_text)
+
+
+    def _on_merge_error(self, generation: int, msg: str) -> None:
+        if generation != self._merge_generation:
+            self._merge_status.pop(generation, None)
+            return
+        self._merge_status.pop(generation, None)
+        self._status_label.setText(msg)
 
 
     def _discovery_jobs_from_model(self) -> List[dict]:
@@ -1717,6 +1874,8 @@ class MainWindow(QMainWindow):
     def _start_transcript_discovery(self) -> None:
         """Probe output folders for existing transcripts after a table load."""
         self._stop_transcript_discovery()
+        if self._scan_batch_active or self._active_scan_workers or self._scan_queue:
+            return
         if self._transcribe_worker is not None and self._transcribe_worker.isRunning():
             return
 
@@ -1740,6 +1899,8 @@ class MainWindow(QMainWindow):
 
 
     def _on_discovery_progress(self, msg: str) -> None:
+        if self._scan_batch_active or self._active_scan_workers:
+            return
         if self._transcribe_worker is not None and self._transcribe_worker.isRunning():
             return
         self._status_label.setText(msg)
@@ -3123,6 +3284,8 @@ class MainWindow(QMainWindow):
     # -- Status bar ------------------------------------------------------------
 
     def _update_status_bar(self) -> None:
+        if self._scan_batch_active or self._active_scan_workers:
+            return
         counts = self._model.status_counts()
         total = counts.get("total", 0)
         transcribed = counts.get("transcribed", 0)
@@ -3173,9 +3336,27 @@ class MainWindow(QMainWindow):
             self._watch_worker.wait(3000)
         ## END if watch worker running....
 
-        if self._scan_worker is not None and self._scan_worker.isRunning():
-            self._scan_worker.quit()
-            self._scan_worker.wait(3000)
+        self._scan_closing = True
+        self._scan_queue.clear()
+        scan_workers = list(self._active_scan_workers.values())
+        for worker in scan_workers:
+            worker.request_cancel()
+        ## END for worker in scan_workers....
+
+        for worker in scan_workers:
+            if worker.isRunning():
+                worker.wait(1500)
+            ## END if worker.isRunning()....
+        ## END for worker in scan_workers....
+
+        self._active_scan_workers.clear()
+        self._active_scan_csv_keys.clear()
+        self._suppressed_scan_roots = []
+        if self._watch_worker is not None:
+            self._watch_worker.set_suppressed_roots([])
+        self._merge_generation += 1
+        if self._merge_worker is not None and self._merge_worker.isRunning():
+            self._merge_worker.wait(1500)
         if self._transcribe_worker is not None and self._transcribe_worker.isRunning():
             self._transcribe_worker.request_cancel()
             self._transcribe_worker.wait(5000)
@@ -3201,6 +3382,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Start in the system tray without showing the window",
     )
     args, qt_args = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
+
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("whisper-timestamped.AudioRecordingManager")
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setOrganizationName("whisper-timestamped")

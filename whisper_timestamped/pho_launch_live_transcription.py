@@ -151,15 +151,14 @@ class LiveWhisperLoggerApp(LiveWhisperTranscriptionAppMixin, EasyTimeSyncParsing
         self.setup_system_tray()
 
     def setup_app_icon(self):
-        """Setup application icon from PNG file based on system theme"""
+        """Setup application icon from icon/app_icon_1024.png."""
         try:
-            # Detect system theme and choose appropriate icon
-            icon_filename = self.get_theme_appropriate_icon()
-            icon_path = Path("icons") / icon_filename
-
+            icon_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "icon" / "app_icon_1024.png"
             if icon_path.exists():
-                # Set window icon
-                self.root.iconphoto(True, tk.PhotoImage(file=str(icon_path)))
+                from PIL import ImageTk
+                with Image.open(icon_path) as img:
+                    self._app_icon_photo = ImageTk.PhotoImage(img.resize((64, 64), Image.Resampling.LANCZOS))
+                self.root.iconphoto(True, self._app_icon_photo)
                 print(f"Application icon set from {icon_path}")
             else:
                 print(f"Icon file not found: {icon_path}")
@@ -580,18 +579,12 @@ class LiveWhisperLoggerApp(LiveWhisperTranscriptionAppMixin, EasyTimeSyncParsing
 
 
     def create_tray_icon(self):
-        """Create icon for the system tray from PNG file based on system theme"""
+        """Create icon for the system tray from icon/app_icon_1024.png."""
         try:
-            # Use the same theme detection as the main icon
-            icon_filename = self.get_theme_appropriate_icon()
-            icon_path = Path("icons") / icon_filename
-
+            icon_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "icon" / "app_icon_1024.png"
             if icon_path.exists():
-                # Load and resize the PNG icon for system tray
-                image = Image.open(str(icon_path))
-                # Resize to appropriate size for system tray (16x16 or 32x32)
-                image = image.resize((16, 16), Image.Resampling.LANCZOS)
-                return image
+                with Image.open(icon_path) as image:
+                    return image.resize((32, 32), Image.Resampling.LANCZOS)
             else:
                 print(f"Tray icon file not found: {icon_path}, using default")
                 return self.create_default_tray_icon()

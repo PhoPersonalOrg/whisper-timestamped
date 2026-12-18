@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -18,6 +19,32 @@ from whisper_timestamped.recording_formats.completeness import (
     skip_watch_reason,
 )
 from whisper_timestamped.recording_formats.registry import get_format
+
+
+def path_under_roots(path: Path, roots: Iterable[Path]) -> bool:
+    """True when *path* is one of *roots* or a file inside one of them."""
+    try:
+        resolved = Path(os.path.normcase(str(Path(path).resolve())))
+    except OSError:
+        resolved = Path(os.path.normcase(str(path)))
+    ## END try resolve path....
+
+    for root in roots:
+        try:
+            root_resolved = Path(os.path.normcase(str(Path(root).resolve())))
+        except OSError:
+            root_resolved = Path(os.path.normcase(str(root)))
+        ## END try resolve root....
+
+        try:
+            resolved.relative_to(root_resolved)
+            return True
+        except ValueError:
+            continue
+        ## END try relative_to....
+    ## END for root in roots....
+
+    return False
 
 
 class FolderWatchWorker(QThread):
@@ -46,6 +73,31 @@ class FolderWatchWorker(QThread):
         self._restart = True
         self._pending: Dict[Path, Tuple[str, Optional[FileSnapshot]]] = {}
         self._emitted_at: Dict[Path, float] = {}
+        self._suppressed_roots: List[Path] = []
+
+
+    def set_suppressed_roots(self, roots: Iterable[Path]) -> None:
+        """Ignore events under directories that are being scanned."""
+        resolved: List[Path] = []
+        for root in roots:
+            try:
+                resolved.append(Path(root).resolve())
+            except OSError:
+                resolved.append(Path(root))
+            ## END try resolve....
+        ## END for root in roots....
+
+        with self._lock:
+            self._suppressed_roots = resolved
+            stale = [
+                path
+                for path in list(self._pending)
+                if path_under_roots(path, resolved)
+            ]
+            for path in stale:
+                self._pending.pop(path, None)
+            ## END for path in stale....
+
 
     def set_folders(self, folders: List[Dict[str, Any]]) -> None:
         """Replace the watch list and restart observers on the next poll."""
@@ -175,6 +227,8 @@ class FolderWatchWorker(QThread):
             return
         if skip_watch_reason(media, fmt) is not None:
             return
+        if path_under_roots(media, self._copy_suppressed_roots()):
+            return
         now = time.time()
         with self._lock:
             last = self._emitted_at.get(media)
@@ -201,6 +255,12 @@ class FolderWatchWorker(QThread):
         ## END with self._lock....
 
         for path, (format_id, previous) in items:
+            if path_under_roots(path, self._copy_suppressed_roots()):
+                with self._lock:
+                    self._pending.pop(path, None)
+                continue
+            ## END if suppressed root....
+
             try:
                 fmt = get_format(format_id)
             except KeyError:
@@ -230,3 +290,8 @@ class FolderWatchWorker(QThread):
                 self._emitted_at[path] = time.time()
             self.file_ready.emit(format_id, str(path))
         ## END for path, (format_id, previous) in items....
+
+
+    def _copy_suppressed_roots(self) -> List[Path]:
+        with self._lock:
+            return list(self._suppressed_roots)

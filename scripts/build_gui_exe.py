@@ -21,6 +21,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENTRY = REPO_ROOT / "scripts" / "gui_exe_entry.py"
+ICON_PNG = REPO_ROOT / "icon" / "app_icon_1024.png"
+ICON_ICO = REPO_ROOT / "icon" / "app_icon.ico"
 
 # PyInstaller refuses to start if these obsolete stdlib backports are installed
 # (enum34 is pulled by the optional realtimestt extra and shadows stdlib enum).
@@ -67,6 +69,8 @@ def main() -> None:
             "--noconfirm",
             "--clean",
             "--name=whisper_timestamped_gui",
+            f"--icon={ICON_ICO if sys.platform == 'win32' else ICON_PNG}",
+            f"--add-data={ICON_PNG}{os.pathsep}icon",
             f"--paths={REPO_ROOT}",
             "--collect-all=PyQt6",
             "--collect-submodules=scripts",
