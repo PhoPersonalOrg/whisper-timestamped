@@ -560,12 +560,17 @@ def extract_for_csv(
             ffprobe_fail += 1
 
         if format_creation is not None:
-            creations.append(format_creation)
+            resolved_creation = format_creation
+            if utc_dt is not None and fmt.id == "ios_whisper_app" and format_creation.endswith(":00"):
+                probe_local = utc_to_local_str(utc_dt, tz_name)
+                if probe_local[:16] == format_creation[:16]:
+                    resolved_creation = probe_local
+            creations.append(resolved_creation)
             creation_ok += 1
             if sys.platform == "win32":
                 try:
                     set_windows_creation_time(
-                        path, local_str_to_utc(format_creation, tz_name)
+                        path, local_str_to_utc(resolved_creation, tz_name)
                     )
                     fs_set_ok += 1
                 except OSError as exc:

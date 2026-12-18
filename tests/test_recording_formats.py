@@ -20,6 +20,7 @@ from whisper_timestamped.recording_formats import (
 from whisper_timestamped.recording_formats.debut import DebutFormat
 from whisper_timestamped.recording_formats.ios_whisper_app import (
     IOSWhisperAppFormat,
+    parse_ios_whisper_app_filename,
 )
 from whisper_timestamped.recording_formats.just_press_record import (
     JustPressRecordFormat,
@@ -479,6 +480,58 @@ class TestIOSWhisperApp(unittest.TestCase):
         self.assertEqual(kwargs["filelist_csv"], Path("dummy.csv"))
         self.assertEqual(kwargs["output_dir"], Path("out"))
         self.assertNotIn("recordings_dir", kwargs)
+
+    def test_extract_creation_time_from_filename(self):
+        fmt = IOSWhisperAppFormat()
+        self.assertEqual(
+            fmt.extract_creation_time(Path("Recording_2026-12-15_1914.m4a")),
+            "2026-12-15 19:14:00",
+        )
+        self.assertEqual(
+            fmt.extract_creation_time(Path("Recording_2026-11-25_2308.caf")),
+            "2026-11-25 23:08:00",
+        )
+        self.assertEqual(
+            fmt.extract_creation_time(Path("Recording_2026-12-15_1914 2.m4a")),
+            "2026-12-15 19:14:00",
+        )
+        self.assertIsNone(parse_ios_whisper_app_filename(Path("Recording_2026-13-45_9999.m4a")))
+        self.assertIsNone(fmt.extract_creation_time(Path("ABCDEF12-3456-7890.m4a")))
+        self.assertIsNone(fmt.extract_creation_time(Path("recovered_recording_1771037730.caf")))
+
+    def test_extract_for_csv_prefers_filename_but_keeps_same_minute_seconds(self):
+        from unittest.mock import patch
+        import pandas as pd
+        from scripts.iOSWhisperAppHelpers import extract_m4a_creation_times as emct
+
+        fmt = IOSWhisperAppFormat()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stale = root / "Recording_2026-12-15_1914.m4a"
+            same_min = root / "Recording_2026-12-15_2351.m4a"
+            opaque = root / "ABCDEF12.m4a"
+            for p in (stale, same_min, opaque):
+                p.write_bytes(b"x")
+            ## END for p in (stale, same_min, opaque)...
+
+            csv_path = root / "files.csv"
+            fmt.ensure_filelist_csv(csv_path, recordings_dir=root)
+
+            probes = {
+                stale.name: (datetime(2026, 12, 17, 2, 23, 27, tzinfo=timezone.utc), 120.0),
+                same_min.name: (datetime(2026, 12, 16, 7, 51, 39, tzinfo=timezone.utc), 60.0),
+                opaque.name: (datetime(2026, 12, 16, 8, 0, 12, tzinfo=timezone.utc), 30.0),
+            }
+            with (
+                patch.object(emct, "probe_format_metadata", side_effect=lambda p: probes[p.name]),
+                patch.object(emct, "set_windows_creation_time"),
+            ):
+                emct.extract_for_csv(csv_path, csv_path, root, "America/Los_Angeles", fmt=fmt)
+
+            df = pd.read_csv(csv_path).set_index("name")
+            self.assertEqual(df.at[stale.name, "extracted_creation_time"], "2026-12-15 19:14:00")
+            self.assertEqual(df.at[same_min.name, "extracted_creation_time"], "2026-12-15 23:51:39")
+            self.assertEqual(df.at[opaque.name, "extracted_creation_time"], "2026-12-16 00:00:12")
 
 
 class TestEnsureFilelist(unittest.TestCase):

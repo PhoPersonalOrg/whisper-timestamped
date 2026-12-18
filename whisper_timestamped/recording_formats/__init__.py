@@ -8,6 +8,7 @@ from whisper_timestamped.recording_formats.base import (
 from whisper_timestamped.recording_formats.debut import DebutFormat
 from whisper_timestamped.recording_formats.ios_whisper_app import (
     IOSWhisperAppFormat,
+    parse_ios_whisper_app_filename,
 )
 from whisper_timestamped.recording_formats.just_press_record import (
     JustPressRecordFormat,
@@ -84,6 +85,7 @@ __all__ = [
     "load_voice_memos_metadata",
     "load_voice_memos_titles",
     "parse_cam_filename",
+    "parse_ios_whisper_app_filename",
     "parse_just_press_record_path",
     "parse_voice_memos_filename",
     "read_timing_sidecar",
