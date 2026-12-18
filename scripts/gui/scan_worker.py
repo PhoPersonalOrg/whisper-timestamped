@@ -96,7 +96,7 @@ class ScanWorker(QThread):
             (
                 probed, creation_ok, duration_ok, _missing_file, _ffprobe_fail,
                 _fs_set_ok, _fs_set_fail, dup_groups, dup_rows,
-                _moved, _skipped, _fail,
+                _moved, _skipped, _fail, reused,
             ) = extract_for_csv(
                 csv_path=self.csv_path,
                 output_path=self.csv_path,
@@ -120,8 +120,9 @@ class ScanWorker(QThread):
             ## END if previous_df is not None....
 
             summary = (
-                f"{label}: Scan complete: {probed} probed, {creation_ok} creation times, "
-                f"{duration_ok} durations, {dup_groups} duplicate groups ({dup_rows} rows)"
+                f"{label}: Scan complete: {probed} probed, {reused} reused, "
+                f"{creation_ok} creation times, {duration_ok} durations, "
+                f"{dup_groups} duplicate groups ({dup_rows} rows)"
             )
             self.progress.emit(summary)
             self.scan_finished.emit(self.source_id, self.fmt.id, self.csv_path)

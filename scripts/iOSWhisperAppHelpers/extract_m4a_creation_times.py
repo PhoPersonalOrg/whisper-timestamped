@@ -44,11 +44,12 @@ import threading
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from whisper_timestamped.path_keys import normalize_path_key
 from whisper_timestamped.recording_formats import (
     DUP_DIR_NAME,
     RecordingsFormat,
@@ -57,6 +58,7 @@ from whisper_timestamped.recording_formats import (
     list_format_ids,
     parse_just_press_record_path,  # re-export for callers
 )
+from whisper_timestamped.recording_formats.base import FILELIST_COLUMNS
 
 DEFAULT_TZ = "America/Los_Angeles"
 _DEFAULT_FORMAT = get_format("ios_whisper_app")
@@ -242,34 +244,99 @@ def set_windows_creation_time(path: Path, utc_dt: datetime) -> None:
         kernel32.CloseHandle(handle)
 
 
-def build_file_list_from_audio_dir(
-    audio_dir: Path,
-    csv_path: Path,
-    tz_name: str,
-    fmt: Optional[RecordingsFormat] = None,
-) -> int:
+def build_file_list_from_audio_dir(audio_dir: Path, csv_path: Path, tz_name: str, fmt: Optional[RecordingsFormat] = None) -> int:
     """
     Scan audio_dir via *fmt* (or auto-detect / ios_whisper_app) and write CSV.
 
-    Columns: name, size_bytes, size_mb, creation_time, modification_time,
-    full_path (+ format extras such as title). Returns the number of rows written.
+    When *csv_path* already exists, keep prior rows for paths still on disk
+    (including extracted metadata and transcript columns), add rows only for
+    newly discovered files, and drop rows whose files are gone. Returns the
+    number of rows written.
     """
     if fmt is None:
         fmt = detect_format(audio_dir) or get_format("ios_whisper_app")
     ## END if fmt is None....
 
-    try:
-        n = fmt.ensure_filelist_csv(
-            csv_path=csv_path,
-            recordings_dir=audio_dir,
-            tz_name=tz_name,
-        )
-    except FileNotFoundError as exc:
-        raise SystemExit(str(exc)) from exc
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
+    prev_df: Optional[pd.DataFrame] = None
+    if csv_path.is_file():
+        try:
+            prev_df = pd.read_csv(csv_path)
+        except (OSError, pd.errors.ParserError, UnicodeDecodeError):
+            prev_df = None
+        ## END try read previous CSV....
+    ## END if csv_path.is_file()....
 
-    print(f"Built file-list CSV ({n} rows) [{fmt.id}] -> {csv_path}")
+    if prev_df is None:
+        try:
+            n = fmt.ensure_filelist_csv(
+                csv_path=csv_path,
+                recordings_dir=audio_dir,
+                tz_name=tz_name,
+            )
+        except FileNotFoundError as exc:
+            raise SystemExit(str(exc)) from exc
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+
+        print(f"Built file-list CSV ({n} rows) [{fmt.id}] -> {csv_path}")
+        return n
+    ## END if prev_df is None....
+
+    if not audio_dir.is_dir():
+        raise SystemExit(f"Audio directory not found: {audio_dir}")
+    paths = fmt.discover_media(audio_dir)
+    if not paths:
+        exts = ", ".join(fmt.media_extensions)
+        raise SystemExit(f"No media files ({exts}) found in: {audio_dir}")
+
+    prev_by_key: Dict[str, Dict[str, Any]] = {}
+    if "full_path" in prev_df.columns:
+        for _, prow in prev_df.iterrows():
+            fp = _cell_str(prow.get("full_path"))
+            if fp:
+                prev_by_key[normalize_path_key(fp)] = prow.to_dict()
+            ## END if fp....
+        ## END for _, prow in prev_df.iterrows()...
+
+    rows: list[Dict[str, Any]] = []
+    added = 0
+    for path in paths:
+        key = normalize_path_key(path)
+        existing = prev_by_key.get(key)
+        if existing is not None:
+            rows.append(existing)
+        else:
+            rows.append(fmt.build_filelist_row(path, tz_name=tz_name))
+            added += 1
+        ## END if existing is not None....
+    ## END for path in paths...
+
+    columns: list[str] = list(FILELIST_COLUMNS)
+    for col in fmt.extra_filelist_columns:
+        if col not in columns:
+            columns.append(col)
+        ## END if col not in columns....
+    ## END for col in fmt.extra_filelist_columns...
+
+    for col in prev_df.columns:
+        if col not in columns:
+            columns.append(col)
+        ## END if col not in columns....
+    ## END for col in prev_df.columns...
+
+    for row in rows:
+        for col in row:
+            if col not in columns:
+                columns.append(col)
+            ## END if col not in columns....
+        ## END for col in row...
+    ## END for row in rows...
+
+    df = pd.DataFrame(rows, columns=columns)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(csv_path, index=False, encoding="utf-8")
+    n = len(rows)
+    print(f"Updated file-list CSV ({n} rows, {added} new) [{fmt.id}] -> {csv_path}")
     return n
 
 
@@ -539,16 +606,20 @@ def extract_for_csv(
     fmt: Optional[RecordingsFormat] = None,
     *,
     cancel_event: Optional[threading.Event] = None,
-) -> Tuple[int, int, int, int, int, int, int, int, int, int, int, int]:
+) -> Tuple[int, int, int, int, int, int, int, int, int, int, int, int, int]:
     """
     Probe each row, set Windows creation time when present, write CSV columns.
+
+    Rows that already have ``extracted_creation_time`` and
+    ``duration (seconds)`` and whose ``size_bytes`` matches the file on disk
+    are reused without calling ``ffprobe`` or ``set_windows_creation_time``.
 
     When *cancel_event* is set, raises ``ScanCancelled`` before writing so a
     partial probe is not persisted.
 
     Returns
     (probed, creation_ok, duration_ok, missing_file, ffprobe_fail,
-     fs_set_ok, fs_set_fail, dup_groups, dup_rows, moved, skipped, fail).
+     fs_set_ok, fs_set_fail, dup_groups, dup_rows, moved, skipped, fail, reused).
     """
     if cancel_event is not None and cancel_event.is_set():
         raise ScanCancelled("scan cancelled")
@@ -560,7 +631,9 @@ def extract_for_csv(
     creations: list[str] = []
     durations_sec: list[str] = []
     durations_hms: list[str] = []
+    size_updates: list[Tuple[object, int]] = []
     probed = 0
+    reused = 0
     creation_ok = 0
     duration_ok = 0
     missing_file = 0
@@ -568,7 +641,7 @@ def extract_for_csv(
     fs_set_ok = 0
     fs_set_fail = 0
 
-    for _, row in df.iterrows():
+    for idx, row in df.iterrows():
         if cancel_event is not None and cancel_event.is_set():
             raise ScanCancelled("scan cancelled")
         path = resolve_audio_path(row, audio_dir)
@@ -581,6 +654,47 @@ def extract_for_csv(
             missing_file += 1
             continue
         ## END if path is None....
+
+        actual_size: Optional[int] = None
+        try:
+            actual_size = int(path.stat().st_size)
+        except OSError:
+            actual_size = None
+        ## END try stat....
+
+        stored_size: Optional[int] = None
+        raw_size = _cell_str(row.get("size_bytes"))
+        if raw_size:
+            try:
+                stored_size = int(float(raw_size))
+            except ValueError:
+                stored_size = None
+            ## END try parse size_bytes....
+        ## END if raw_size....
+
+        stored_ct = _cell_str(row.get(COL_CREATION))
+        stored_dur = _cell_str(row.get(COL_DURATION_SEC))
+        if stored_ct and stored_dur and actual_size is not None and stored_size == actual_size:
+            creations.append(stored_ct)
+            durations_sec.append(stored_dur)
+            stored_hms = _cell_str(row.get(COL_DURATION_HMS))
+            if not stored_hms:
+                try:
+                    stored_hms = format_duration_hms(float(stored_dur))
+                except ValueError:
+                    stored_hms = ""
+                ## END try format_duration_hms....
+            ## END if not stored_hms....
+            durations_hms.append(stored_hms)
+            creation_ok += 1
+            duration_ok += 1
+            reused += 1
+            continue
+        ## END if reuse cached row....
+
+        if actual_size is not None and stored_size != actual_size:
+            size_updates.append((idx, actual_size))
+        ## END if size changed....
 
         probed += 1
         utc_dt, duration_sec = probe_format_metadata(path)
@@ -632,10 +746,21 @@ def extract_for_csv(
             durations_sec.append("")
             durations_hms.append("")
         ## END if duration_sec....
-    ## END for _, row in df.iterrows()....
+    ## END for idx, row in df.iterrows()...
 
     if cancel_event is not None and cancel_event.is_set():
         raise ScanCancelled("scan cancelled")
+
+    if size_updates:
+        if "size_bytes" not in df.columns:
+            df["size_bytes"] = pd.NA
+        if COL_SIZE_MB not in df.columns:
+            df[COL_SIZE_MB] = ""
+        df[COL_SIZE_MB] = df[COL_SIZE_MB].astype(object)
+        for row_idx, new_size in size_updates:
+            df.at[row_idx, "size_bytes"] = new_size
+            df.at[row_idx, COL_SIZE_MB] = f"{new_size / 1_048_576:.3f}"
+        ## END for row_idx, new_size in size_updates...
 
     df[COL_CREATION] = creations
     df[COL_DURATION_SEC] = durations_sec
@@ -665,6 +790,7 @@ def extract_for_csv(
         moved,
         skipped,
         fail,
+        reused,
     )
 
 
@@ -805,6 +931,7 @@ def main() -> None:
         moved,
         skipped,
         fail,
+        reused,
     ) = extract_for_csv(
         csv_path=csv_path,
         output_path=output_path,
@@ -815,8 +942,9 @@ def main() -> None:
     )
 
     print(
-        f"Done. probed={probed} creation_ok={creation_ok} duration_ok={duration_ok} "
-        f"missing_file={missing_file} ffprobe_fail={ffprobe_fail} "
+        f"Done. probed={probed} reused={reused} creation_ok={creation_ok} "
+        f"duration_ok={duration_ok} missing_file={missing_file} "
+        f"ffprobe_fail={ffprobe_fail} "
         f"fs_set_ok={fs_set_ok} fs_set_fail={fs_set_fail} "
         f"dup_groups={dup_groups} dup_rows={dup_rows} "
         f"moved={moved} skipped={skipped} fail={fail} -> {output_path}"

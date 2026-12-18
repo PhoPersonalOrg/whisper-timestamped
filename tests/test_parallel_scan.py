@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
@@ -24,6 +25,7 @@ from scripts.gui.main_window import MainWindow
 from scripts.gui.scan_worker import ScanWorker
 from scripts.iOSWhisperAppHelpers.extract_m4a_creation_times import (
     ScanCancelled,
+    build_file_list_from_audio_dir,
     extract_for_csv,
     set_windows_creation_time,
 )
@@ -192,6 +194,118 @@ class TestExtractCancelAndCreationTime(unittest.TestCase):
             self.assertGreaterEqual(first, 1)
             self.assertEqual(same, first)
             self.assertEqual(calls["set"], first + 1)
+
+    def test_rescan_skips_cached_row_and_preserves_transcript_columns(self):
+        fmt = get_format("ios_whisper_app")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            keep = root / "Recording_2026-12-15_1914.m4a"
+            keep.write_bytes(b"12345")
+            gone = root / "Recording_2026-12-15_1915.m4a"
+            gone.write_bytes(b"999")
+            csv_path = root / "filelist.csv"
+
+            build_file_list_from_audio_dir(root, csv_path, "America/Los_Angeles", fmt=fmt)
+            with (
+                patch(
+                    "scripts.iOSWhisperAppHelpers.extract_m4a_creation_times.probe_format_metadata",
+                    return_value=(datetime(2026, 12, 16, 3, 14, 10, tzinfo=ZoneInfo("UTC")), 42.5),
+                ),
+                patch(
+                    "scripts.iOSWhisperAppHelpers.extract_m4a_creation_times.set_windows_creation_time",
+                ),
+            ):
+                res1 = extract_for_csv(csv_path, csv_path, root, "America/Los_Angeles", fmt=fmt)
+            self.assertEqual(res1[0], 2)  # probed
+            self.assertEqual(res1[12], 0)  # reused
+
+            # Attach transcript column and remove one file; also normalize slash variant.
+            df = pd.read_csv(csv_path)
+            df["transcript_path"] = "transcriptions/keep.txt"
+            df.loc[df["name"] == keep.name, "full_path"] = str(keep).replace("\\", "/")
+            df.to_csv(csv_path, index=False)
+            gone.unlink()
+
+            probed_paths: list[Path] = []
+            set_time_paths: list[Path] = []
+
+            def _probe(path: Path):
+                probed_paths.append(path)
+                return datetime(2026, 12, 16, 3, 14, 10, tzinfo=ZoneInfo("UTC")), 42.5
+
+            def _set_time(path: Path, _dt: datetime):
+                set_time_paths.append(path)
+
+            build_file_list_from_audio_dir(root, csv_path, "America/Los_Angeles", fmt=fmt)
+            with (
+                patch(
+                    "scripts.iOSWhisperAppHelpers.extract_m4a_creation_times.probe_format_metadata",
+                    side_effect=_probe,
+                ),
+                patch(
+                    "scripts.iOSWhisperAppHelpers.extract_m4a_creation_times.set_windows_creation_time",
+                    side_effect=_set_time,
+                ),
+            ):
+                res2 = extract_for_csv(csv_path, csv_path, root, "America/Los_Angeles", fmt=fmt)
+
+            self.assertEqual(probed_paths, [])
+            self.assertEqual(set_time_paths, [])
+            self.assertEqual(res2[0], 0)
+            self.assertEqual(res2[12], 1)
+
+            after = pd.read_csv(csv_path)
+            self.assertEqual(list(after["name"]), [keep.name])
+            self.assertEqual(after.iloc[0]["transcript_path"], "transcriptions/keep.txt")
+            self.assertEqual(float(after.iloc[0]["duration (seconds)"]), 42.5)
+
+    def test_rescan_probes_new_missing_duration_and_resized_files(self):
+        fmt = get_format("ios_whisper_app")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cached = root / "Recording_2026-12-15_1000.m4a"
+            no_dur = root / "Recording_2026-12-15_1001.m4a"
+            resized = root / "Recording_2026-12-15_1002.m4a"
+            for p, data in ((cached, b"aaa"), (no_dur, b"bbb"), (resized, b"ccc")):
+                p.write_bytes(data)
+            ## END for p, data in ((cached, b"aaa"), (no_dur, b"bbb"), (resized, b"ccc"))...
+
+            csv_path = root / "filelist.csv"
+            build_file_list_from_audio_dir(root, csv_path, "America/Los_Angeles", fmt=fmt)
+            df = pd.read_csv(csv_path)
+            df["extracted_creation_time"] = "2026-12-15 10:00:00"
+            df["duration (seconds)"] = ["10.000", "", "30.000"]
+            df["duration_hms"] = ["00:00:10", "", "00:00:30"]
+            df.to_csv(csv_path, index=False)
+
+            resized.write_bytes(b"cccccc")
+            added = root / "Recording_2026-12-15_1003.m4a"
+            added.write_bytes(b"ddd")
+
+            probed_names: list[str] = []
+
+            def _probe(path: Path):
+                probed_names.append(path.name)
+                return datetime(2026, 12, 15, 18, 0, 0, tzinfo=ZoneInfo("UTC")), 15.0
+
+            build_file_list_from_audio_dir(root, csv_path, "America/Los_Angeles", fmt=fmt)
+            with (
+                patch(
+                    "scripts.iOSWhisperAppHelpers.extract_m4a_creation_times.probe_format_metadata",
+                    side_effect=_probe,
+                ),
+                patch(
+                    "scripts.iOSWhisperAppHelpers.extract_m4a_creation_times.set_windows_creation_time",
+                ),
+            ):
+                res = extract_for_csv(csv_path, csv_path, root, "America/Los_Angeles", fmt=fmt)
+
+            self.assertEqual(sorted(probed_names), sorted([no_dur.name, resized.name, added.name]))
+            self.assertEqual(res[0], 3)  # probed
+            self.assertEqual(res[12], 1)  # reused
+
+            after = pd.read_csv(csv_path).set_index("name")
+            self.assertEqual(int(after.loc[resized.name, "size_bytes"]), 6)
 
 
 class TestScanWorker(unittest.TestCase):
