@@ -234,8 +234,33 @@ def default_watch_folders(
     """
     Watch specs for canonical formats whose default recordings dir exists.
 
-    Each item: ``{format_id, path, enabled, recursive}``.
+    Each item: ``{format_id, path, enabled, recursive, default_output_dir}``.
+    ``default_output_dir`` is relative to the watch folder when the format's
+    output lives under it (typically ``transcriptions``).
     """
+
+    def _subfn_output_dir(fmt_root: Path, fmt_output: Optional[Path]) -> str:
+        if fmt_output is None:
+            return "transcriptions"
+        out = Path(fmt_output)
+        pairs: List[Tuple[Path, Path]] = [(fmt_root, out)]
+        try:
+            pairs.append(
+                (fmt_root.expanduser().resolve(), out.expanduser().resolve())
+            )
+        except OSError:
+            pass
+        for candidate_root, candidate_out in pairs:
+            try:
+                rel = candidate_out.relative_to(candidate_root)
+            except ValueError:
+                continue
+            text = rel.as_posix()
+            return text if text else "."
+        ## END for candidate_root, candidate_out in pairs....
+
+        return str(out)
+
     chosen: Iterable[RecordingsFormat]
     if formats is None:
         chosen = list_canonical_formats()
@@ -259,6 +284,7 @@ def default_watch_folders(
                 "path": key,
                 "enabled": True,
                 "recursive": bool(fmt.nest_one_level),
+                "default_output_dir": _subfn_output_dir(root, fmt.default_output_dir),
             }
         )
     ## END for fmt in chosen....
@@ -294,6 +320,9 @@ def normalize_watch_folders(raw: Any) -> List[Dict[str, Any]]:
                 "path": path,
                 "enabled": bool(item.get("enabled", True)),
                 "recursive": bool(recursive),
+                "default_output_dir": str(
+                    item.get("default_output_dir") or item.get("output_dir") or ""
+                ).strip(),
             }
         )
     ## END for item in raw....
@@ -305,12 +334,30 @@ def output_dir_for_format(
     fmt: RecordingsFormat,
     recordings_dir: Optional[Path] = None,
 ) -> Path:
-    """Format default output dir, else ``<recordings_dir>/transcriptions``."""
+    """Format default output dir, else ``<recordings_dir>/transcriptions``.
+
+    A *recordings_dir* other than the format's default recordings dir uses
+    ``<recordings_dir>/transcriptions`` so each watch folder keeps its own
+    transcripts.
+    """
+    default_root = Path(fmt.default_recordings_dir)
+    root = Path(recordings_dir) if recordings_dir is not None else default_root
+    if recordings_dir is not None:
+        same = False
+        try:
+            same = (
+                root.expanduser().resolve() == default_root.expanduser().resolve()
+            )
+        except OSError:
+            same = os.path.normcase(str(root)) == os.path.normcase(str(default_root))
+        if not same:
+            return root / "transcriptions"
+        ## END if recordings_dir is a different folder....
+
+    ## END if recordings_dir is not None....
+
     if fmt.default_output_dir is not None:
         return Path(fmt.default_output_dir)
-    root = Path(recordings_dir) if recordings_dir is not None else Path(
-        fmt.default_recordings_dir
-    )
     return root / "transcriptions"
 
 

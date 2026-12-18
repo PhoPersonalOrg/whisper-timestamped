@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 import pandas as pd
 from PyQt6.QtCore import QItemSelectionModel, Qt, QThread, QTimer
@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QTableView,
     QTextEdit,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
     QMessageBox,
@@ -155,6 +156,25 @@ def _format_time(seconds: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+_LOG_DOCK_MAX_HEIGHT = 180
+_LOG_UNBOUNDED_HEIGHT = 16777215
+
+
+class _LogWindow(QWidget):
+    """Detached top-level window hosting the transcription log widget."""
+
+    def __init__(self, on_close) -> None:
+        super().__init__(None, Qt.WindowType.Window)
+        self.setObjectName("transcriptionLogWindow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._on_close = on_close
+
+
+    def closeEvent(self, event) -> None:
+        self._on_close()
+        event.accept()
+
+
 class MainWindow(QMainWindow):
     """Central window for the Audio Recording Manager."""
 
@@ -211,6 +231,8 @@ class MainWindow(QMainWindow):
         self._idle_paused: bool = False
         self._syncing_selection: bool = False
         self._calendar_refresh_pending: bool = False
+        self._log_window: Optional[_LogWindow] = None
+        self._log_window_layout: Optional[QVBoxLayout] = None
 
         # -- Build UI ------------------------------------------------------------
         self._build_menu()
@@ -496,6 +518,7 @@ class MainWindow(QMainWindow):
 
     def _build_playback_dock(self) -> None:
         dock = QDockWidget("Playback", self)
+        dock.setObjectName("playbackDock")
         dock.setFeatures(
             QDockWidget.DockWidgetFeature.DockWidgetClosable
             | QDockWidget.DockWidgetFeature.DockWidgetMovable
@@ -558,7 +581,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._now_playing)
 
         dock.setWidget(container)
+        self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.BottomDockWidgetArea)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        dock.hide()  # Hidden unless a single recording is selected
+        self._playback_dock = dock
 
         # Seek state
         self._is_seeking = False
@@ -568,17 +595,116 @@ class MainWindow(QMainWindow):
 
     def _build_log_dock(self) -> None:
         dock = QDockWidget("Transcription Log", self)
+        dock.setObjectName("transcriptionLogDock")
         dock.setFeatures(
             QDockWidget.DockWidgetFeature.DockWidgetClosable
             | QDockWidget.DockWidgetFeature.DockWidgetMovable
         )
+
+        title_bar = QWidget(dock)
+        title_bar.setObjectName("dockTitleBar")
+        title_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        title_layout = QHBoxLayout(title_bar)
+        title_layout.setContentsMargins(8, 4, 6, 4)
+        title_layout.setSpacing(4)
+        title_label = QLabel("Transcription Log", title_bar)
+        title_label.setObjectName("dockTitleLabel")
+        title_layout.addWidget(title_label)
+        title_layout.addStretch(1)
+
+        self._log_popout_btn = QToolButton(title_bar)
+        self._log_popout_btn.setObjectName("dockTitleBtn")
+        self._log_popout_btn.setText("↗")
+        self._log_popout_btn.setToolTip("Pop out to separate window")
+        self._log_popout_btn.clicked.connect(self._pop_out_log_window)
+        title_layout.addWidget(self._log_popout_btn)
+
+        self._log_close_btn = QToolButton(title_bar)
+        self._log_close_btn.setObjectName("dockTitleBtn")
+        self._log_close_btn.setText("×")
+        self._log_close_btn.setToolTip("Hide transcription log")
+        self._log_close_btn.clicked.connect(dock.hide)
+        title_layout.addWidget(self._log_close_btn)
+        dock.setTitleBarWidget(title_bar)
+
         self._log_text = QPlainTextEdit()
         self._log_text.setReadOnly(True)
-        self._log_text.setMaximumHeight(180)
+        self._log_text.setMaximumHeight(_LOG_DOCK_MAX_HEIGHT)
         dock.setWidget(self._log_text)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        self.splitDockWidget(self._playback_dock, dock, Qt.Orientation.Vertical)
         dock.hide()  # Hidden by default, shown during transcription
         self._log_dock = dock
+
+
+    def _pop_out_log_window(self) -> None:
+        """Detach the transcription log into a separate top-level window."""
+        if self._log_window is None:
+            def _on_closed() -> None:
+                running = self._transcribe_worker is not None and self._transcribe_worker.isRunning()
+                self._dock_log_window(show_dock=running)
+
+            win = _LogWindow(_on_closed)
+            win.setWindowTitle("Transcription Log")
+            win.setWindowIcon(self.windowIcon())
+            win.resize(900, 420)
+            layout = QVBoxLayout(win)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+
+            header = QWidget(win)
+            header.setObjectName("dockTitleBar")
+            header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            header_layout = QHBoxLayout(header)
+            header_layout.setContentsMargins(8, 4, 6, 4)
+            header_layout.addStretch(1)
+            dock_btn = QToolButton(header)
+            dock_btn.setObjectName("dockTitleBtn")
+            dock_btn.setText("↙ Dock")
+            dock_btn.setToolTip("Dock back into main window")
+            dock_btn.clicked.connect(lambda: self._dock_log_window(show_dock=True))
+            header_layout.addWidget(dock_btn)
+            layout.addWidget(header)
+
+            self._log_window = win
+            self._log_window_layout = layout
+        ## END if _log_window is None....
+
+        if self._log_dock.widget() is self._log_text:
+            self._log_dock.setWidget(None)
+            self._log_text.setParent(self._log_window)
+            self._log_text.setMaximumHeight(_LOG_UNBOUNDED_HEIGHT)
+            assert self._log_window_layout is not None
+            self._log_window_layout.addWidget(self._log_text, stretch=1)
+            self._log_text.show()
+        ## END if log still docked....
+
+        self._log_dock.hide()
+        self._log_window.show()
+        self._log_window.raise_()
+        self._log_window.activateWindow()
+
+
+    def _dock_log_window(self, show_dock: bool = True) -> None:
+        """Return the transcription log widget from the detached window to its dock."""
+        if self._log_window is None:
+            if show_dock:
+                self._log_dock.show()
+            return
+        ## END if no log window....
+
+        if self._log_dock.widget() is not self._log_text:
+            if self._log_window_layout is not None:
+                self._log_window_layout.removeWidget(self._log_text)
+            self._log_text.setMaximumHeight(_LOG_DOCK_MAX_HEIGHT)
+            self._log_dock.setWidget(self._log_text)
+            self._log_text.show()
+        ## END if log is detached....
+
+        if self._log_window.isVisible():
+            self._log_window.hide()
+        if show_dock and not self._force_quit:
+            self._log_dock.show()
 
 
     # ── Status Bar ───────────────────────────────────────────────────────────
@@ -605,8 +731,10 @@ class MainWindow(QMainWindow):
         self._model.data_changed_signal.connect(self._refresh_calendar)
         self._proxy.layoutChanged.connect(self._refresh_calendar)
         self._proxy.modelReset.connect(self._refresh_calendar)
+        self._proxy.modelReset.connect(self._on_selection_changed)
         self._proxy.rowsInserted.connect(self._refresh_calendar)
         self._proxy.rowsRemoved.connect(self._refresh_calendar)
+        self._proxy.rowsRemoved.connect(self._on_selection_changed)
         self._player.position_changed.connect(self._on_position_changed)
         self._player.duration_changed.connect(self._on_duration_changed)
         self._player.state_changed.connect(self._on_player_state_changed)
@@ -756,8 +884,24 @@ class MainWindow(QMainWindow):
         ## END if not ok....
 
     def _on_settings_clicked(self) -> None:
+        folders: List[Dict[str, Any]] = []
+        for spec in self._prefs.get("watch_folders") or []:
+            item = dict(spec)
+            if not str(item.get("default_output_dir") or "").strip():
+                sid = find_source_id_by_audio_dir(
+                    self._sources, item.get("path") or ""
+                )
+                if sid and (self._sources[sid].default_output_dir or "").strip():
+                    item["default_output_dir"] = self._sources[sid].default_output_dir
+                ## END if matching source has an output dir....
+
+            ## END if watch folder output dir is empty....
+
+            folders.append(item)
+        ## END for spec in watch_folders....
+
         dlg = SettingsDialog(
-            self._prefs.get("watch_folders") or [],
+            folders,
             auto_transcribe=bool(self._prefs.get("watch_enabled", True)),
             start_with_windows=is_start_with_windows(),
             show_autostart=sys.platform == "win32",
@@ -790,7 +934,26 @@ class MainWindow(QMainWindow):
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        self._prefs["watch_folders"] = dlg.folders()
+        saved_folders = dlg.folders()
+        self._prefs["watch_folders"] = saved_folders
+        sources_changed = False
+        for item in saved_folders:
+            sid = find_source_id_by_audio_dir(self._sources, item.get("path") or "")
+            if not sid or sid not in self._sources:
+                continue
+            src = self._sources[sid]
+            new_out = str(item.get("default_output_dir") or "").strip()
+            if (src.default_output_dir or "").strip() != new_out:
+                src.default_output_dir = new_out
+                sources_changed = True
+            ## END if output dir changed....
+
+        ## END for item in saved_folders....
+
+        if sources_changed:
+            self._mark_config_dirty()
+        ## END if sources_changed....
+
         self._prefs["watch_enabled"] = dlg.auto_transcribe()
         self._prefs["watch_run_when"] = dlg.run_when()
         self._prefs["watch_idle_seconds"] = dlg.idle_seconds()
@@ -852,20 +1015,26 @@ class MainWindow(QMainWindow):
         self._status_label.setText(f"Watch error: {message}")
         self._update_tray_tooltip()
 
-    def _watch_root_for(self, format_id: str, path: Path) -> Path:
+    def _watch_spec_for(self, format_id: str, path: Path) -> Optional[Dict[str, Any]]:
         for spec in self._prefs.get("watch_folders") or []:
             if str(spec.get("format_id") or "") != format_id:
                 continue
             root = Path(str(spec.get("path") or ""))
             try:
                 path.resolve().relative_to(root.resolve())
-                return root
+                return spec
             except ValueError:
                 continue
             ## END try relative_to....
 
         ## END for spec in watch_folders....
 
+        return None
+
+    def _watch_root_for(self, format_id: str, path: Path) -> Path:
+        spec = self._watch_spec_for(format_id, path)
+        if spec is not None:
+            return Path(str(spec.get("path") or ""))
         return path.parent
 
     def _upsert_watched_recording(self, format_id: str, path: Path) -> Optional[int]:
@@ -879,6 +1048,7 @@ class MainWindow(QMainWindow):
         except OSError:
             return None
         watch_root = self._watch_root_for(format_id, path)
+        watch_spec = self._watch_spec_for(format_id, path)
         source_id = find_source_id_by_audio_dir(self._sources, watch_root)
         if source_id is None:
             # Prefer a source whose audio_dir contains this file.
@@ -908,6 +1078,9 @@ class MainWindow(QMainWindow):
                 csv_path=csv_path,
                 timezone=tz,
                 source_id=source_id,
+                default_output_dir=str(
+                    (watch_spec or {}).get("default_output_dir") or ""
+                ),
             )
             self._mark_config_dirty()
             self._save_prefs()
@@ -964,13 +1137,7 @@ class MainWindow(QMainWindow):
         job = self._model.job_state(df_index)
         if job and job.get("phase") in ("queued", "transcribing", "cancelling"):
             return
-        format_id = str(row.get("format_id") or "")
-        try:
-            fmt = get_format(format_id)
-        except KeyError:
-            return
-        full_path = Path(str(row.get("full_path") or ""))
-        output_dir = output_dir_for_format(fmt, self._watch_root_for(format_id, full_path))
+        output_dir = self._output_dir_for_row(row)
         base_name = base_name_from_row(row)
         if not base_name:
             return
@@ -1020,7 +1187,8 @@ class MainWindow(QMainWindow):
         """
         Resolve transcription output dir for a manual/auto batch.
 
-        Precedence: source default_output_dir, Settings fallback, CSV/format.
+        Precedence: source default_output_dir, watch-folder output dir,
+        Settings fallback, CSV/format.
         """
         if not selected_df.empty:
             return self._output_dir_for_row(selected_df.iloc[0])
@@ -1035,15 +1203,35 @@ class MainWindow(QMainWindow):
             resolved = resolve_source_output_dir(spec)
             if resolved is not None:
                 return resolved
+        format_id = str(row.get("format_id") or "")
+        full_path = Path(str(row.get("full_path") or ""))
+        watch = self._watch_spec_for(format_id, full_path) if str(full_path) else None
+        if watch is not None:
+            raw = str(watch.get("default_output_dir") or "").strip()
+            if raw:
+                resolved = resolve_source_output_dir(
+                    SourceSpec(
+                        id="watch",
+                        audio_dir=str(watch.get("path") or ""),
+                        format_id=format_id,
+                        default_output_dir=raw,
+                    )
+                )
+                if resolved is not None:
+                    return resolved
+                ## END if resolved is not None....
+
+            ## END if raw....
+
+        ## END if watch is not None....
+
         prefs = self._prefs_output_dir()
         if prefs is not None:
             return prefs
-        format_id = str(row.get("format_id") or "")
         try:
             fmt = get_format(format_id)
         except KeyError:
             return Path("transcriptions")
-        full_path = Path(str(row.get("full_path") or ""))
         return output_dir_for_format(fmt, self._watch_root_for(format_id, full_path))
 
     def _drain_auto_queue(self) -> None:
@@ -2215,8 +2403,12 @@ class MainWindow(QMainWindow):
 
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Show log dock
-        self._log_dock.show()
+        # Show log (docked or detached)
+        if self._log_window is not None and self._log_dock.widget() is not self._log_text:
+            self._log_window.show()
+            self._log_window.raise_()
+        else:
+            self._log_dock.show()
         self._log_text.clear()
         self._log_text.appendPlainText(
             f"Starting {origin} transcription of {len(selected_df)} file(s)…\n"
@@ -2659,6 +2851,7 @@ class MainWindow(QMainWindow):
         self._playing_row = visual_row
 
         # Update transcript preview for the playing row
+        self._playback_dock.show()
         self._update_transcript_preview(row_data)
         self._show_waveform_for_path(audio_path)
 
@@ -2681,27 +2874,33 @@ class MainWindow(QMainWindow):
         sel_model = self._table.selectionModel()
         if sel_model is None:
             self._update_transcript_preview(None)
+            self._playback_dock.hide()
             return
 
         selected_rows = sel_model.selectedRows()
         if not selected_rows:
             self._update_transcript_preview(None)
+            self._playback_dock.hide()
             return
 
         proxy_idx = selected_rows[0]
         source_idx = self._proxy.mapToSource(proxy_idx)
         if not source_idx.isValid():
             self._update_transcript_preview(None)
+            self._playback_dock.hide()
             return
 
         row_data = self._model.get_row_data(source_idx.row())
         self._update_transcript_preview(row_data)
-        if row_data is not None:
+        if len(selected_rows) == 1 and row_data is not None:
+            self._playback_dock.show()
             media_path = self._resolve_media_path(row_data.get("full_path", ""))
             if media_path is not None:
                 self._show_waveform_for_path(media_path)
             ## END if media_path....
-        ## END if row_data....
+        else:
+            self._playback_dock.hide()
+        ## END if single valid selection....
 
 
     def _visible_calendar_entries(self) -> List[CalendarEntry]:
@@ -3323,10 +3522,15 @@ class MainWindow(QMainWindow):
         ):
             self._save_prefs()
             event.ignore()
+            if self._log_window is not None and self._log_window.isVisible():
+                self._log_window.hide()
             self.hide()
             return
         ## END if hide to tray....
 
+        if self._log_window is not None:
+            self._dock_log_window(show_dock=False)
+            self._log_window.close()
         self._save_prefs()
         self._stop_waveform_prefetch()
         self._player.cleanup()

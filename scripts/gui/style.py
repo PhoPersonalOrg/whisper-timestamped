@@ -328,6 +328,30 @@ QDockWidget::title {{
     border-bottom: 1px solid {_BORDER};
     font-weight: 600;
 }}
+QWidget#dockTitleBar {{
+    background-color: {_BG_MID};
+    border-bottom: 1px solid {_BORDER};
+}}
+QLabel#dockTitleLabel {{
+    font-weight: 600;
+}}
+QToolButton#dockTitleBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: 4px;
+    padding: 2px 6px;
+    color: {_FG_DIM};
+    font-size: 12px;
+    font-weight: 600;
+}}
+QToolButton#dockTitleBtn:hover {{
+    background-color: {_BG_HOVER};
+    color: {_FG};
+}}
+QWidget#transcriptionLogWindow {{
+    background-color: {_BG_DARK};
+    color: {_FG};
+}}
 
 /* ── Group Box ──────────────────────────────────────────────────── */
 QGroupBox {{

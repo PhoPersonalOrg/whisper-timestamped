@@ -58,12 +58,14 @@ class TestSettingsDialogAccessors(unittest.TestCase):
                 "path": "C:/recordings/cam",
                 "enabled": True,
                 "recursive": False,
+                "default_output_dir": "transcriptions",
             },
             {
                 "format_id": format_id,
                 "path": "C:/recordings/extra",
                 "enabled": False,
                 "recursive": True,
+                "default_output_dir": "D:/absolute/out",
             },
         ]
         dlg = SettingsDialog(

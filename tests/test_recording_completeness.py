@@ -12,6 +12,8 @@ from pathlib import Path
 from whisper_timestamped.recording_formats.completeness import (
     default_watch_folders,
     is_recording_complete,
+    normalize_watch_folders,
+    output_dir_for_format,
     recording_path_for_event,
     skip_watch_reason,
 )
@@ -225,6 +227,47 @@ class TestDefaultWatchFolders(unittest.TestCase):
             self.assertTrue(folders[0]["recursive"])
             self.assertEqual(folders[0]["format_id"], "just_press_record")
         ## END with tempfile....
+
+    def test_default_output_dir_is_relative_transcriptions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cam"
+            root.mkdir()
+            cam = RecContinuousVideoRecorderFormat()
+            cam.default_recordings_dir = root
+            cam.default_output_dir = root / "transcriptions"
+            folders = default_watch_folders(formats=[cam], require_existing=True)
+            self.assertEqual(len(folders), 1)
+            self.assertEqual(folders[0]["default_output_dir"], "transcriptions")
+        ## END with tempfile....
+
+    def test_normalize_preserves_default_output_dir(self) -> None:
+        raw = [
+            {
+                "format_id": "voice_memos",
+                "path": "C:/memos",
+                "enabled": True,
+                "output_dir": "transcriptions",
+            },
+            {
+                "format_id": "ios_whisper_app",
+                "path": "D:/ios",
+                "default_output_dir": r"E:\transcripts",
+                "recursive": False,
+            },
+        ]
+        folders = normalize_watch_folders(raw)
+        self.assertEqual(len(folders), 2)
+        self.assertEqual(folders[0]["default_output_dir"], "transcriptions")
+        self.assertEqual(folders[1]["default_output_dir"], r"E:\transcripts")
+
+    def test_output_dir_for_other_recordings_dir(self) -> None:
+        fmt = RecContinuousVideoRecorderFormat()
+        other = Path(r"C:/other/recordings")
+        self.assertEqual(output_dir_for_format(fmt, other), other / "transcriptions")
+        self.assertEqual(
+            output_dir_for_format(fmt, fmt.default_recordings_dir),
+            Path(fmt.default_output_dir),
+        )
 
 
 if __name__ == "__main__":

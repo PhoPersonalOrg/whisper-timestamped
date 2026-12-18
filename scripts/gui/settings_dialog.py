@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QStackedWidget,
@@ -46,6 +47,12 @@ from scripts.gui.preferences import (
     DEFAULT_TRANSCRIBE_MODEL,
     is_cohere_like_backend,
     transcribe_backend_choices,
+)
+from whisper_timestamped.app_config import (
+    SourceSpec,
+    infer_default_output_dir,
+    resolve_source_output_dir,
+    serialize_output_dir_for_source,
 )
 from whisper_timestamped.recording_formats import (
     canonical_format_id,
@@ -92,9 +99,9 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(780)
+        self.setMinimumWidth(860)
         self.setMinimumHeight(520)
-        self.resize(920, 580)
+        self.resize(1040, 580)
 
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -309,9 +316,9 @@ class SettingsDialog(QDialog):
     def _build_watch_tab(self, folders: List[Dict[str, Any]]) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        self._table = QTableWidget(0, 4)
+        self._table = QTableWidget(0, 5)
         self._table.setHorizontalHeaderLabels(
-            ["On", "Format", "Folder", "Recursive"]
+            ["On", "Format", "Folder", "Output dir", "Recursive"]
         )
         self._table.verticalHeader().setVisible(False)
         self._table.setShowGrid(False)
@@ -330,7 +337,8 @@ class SettingsDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self._table, stretch=1)
 
         for spec in folders:
@@ -344,27 +352,63 @@ class SettingsDialog(QDialog):
         add_btn.clicked.connect(self._add_folder)
         remove_btn = QPushButton("Remove")
         remove_btn.clicked.connect(self._remove_selected)
+        output_btn = QPushButton("Set output…")
+        output_btn.clicked.connect(self._set_output_for_selected)
         row_btns.addWidget(add_btn)
         row_btns.addWidget(remove_btn)
+        row_btns.addWidget(output_btn)
         row_btns.addStretch()
         layout.addLayout(row_btns)
+        hint = QLabel(
+            "Output dir is per watch folder. A relative path (for example "
+            "transcriptions) is inside that folder. An absolute path is used "
+            "as-is. Leave blank to fall back to Transcription → Default output dir."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         return tab
 
     def _fit_watch_table_columns(self) -> None:
         """Size On/Format/Recursive to contents; keep Folder as the stretch column."""
         header = self._table.horizontalHeader()
-        for col in (0, 1, 3):
+        for col in (0, 1, 3, 4):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        ## END for col in (0, 1, 3)....
+        ## END for col in (0, 1, 3, 4)....
 
         self._table.resizeColumnsToContents()
         # Format ids are long; give the combo column room even if sizeHint is tight.
         format_width = max(self._table.columnWidth(1), 200)
+        output_width = max(self._table.columnWidth(3), 180)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         self._table.setColumnWidth(1, format_width)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self._table.setColumnWidth(3, output_width)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+
+    def _resolved_watch_output(self, folder: str, output: str) -> Path:
+        """Resolve a watch-folder output string against its recordings folder."""
+        raw = (output or "").strip()
+        audio = (folder or "").strip()
+        if raw:
+            resolved = resolve_source_output_dir(
+                SourceSpec(
+                    id="watch",
+                    audio_dir=audio,
+                    format_id="",
+                    default_output_dir=raw,
+                )
+            )
+            if resolved is not None:
+                return resolved
+            ## END if resolved is not None....
+
+        ## END if raw....
+
+        if audio:
+            return Path(audio) / "transcriptions"
+        return Path("transcriptions")
 
     def _set_cohere_model_selection(self, model: str) -> None:
         idx = self._model_combo.findData(model)
@@ -498,6 +542,19 @@ class SettingsDialog(QDialog):
         path_item.setToolTip(path_text)
         self._table.setItem(row, 2, path_item)
 
+        output_text = str(spec.get("default_output_dir") or "")
+        output_item = QTableWidgetItem(output_text)
+        resolved = self._resolved_watch_output(path_text, output_text)
+        if output_text.strip():
+            output_item.setToolTip(str(resolved))
+        else:
+            output_item.setToolTip(
+                "Blank: Settings default output dir, else " + str(resolved)
+            )
+        ## END if output_text.strip()....
+
+        self._table.setItem(row, 3, output_item)
+
         recursive_item = QTableWidgetItem()
         recursive_item.setFlags(
             Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
@@ -507,7 +564,7 @@ class SettingsDialog(QDialog):
             if spec.get("recursive")
             else Qt.CheckState.Unchecked
         )
-        self._table.setItem(row, 3, recursive_item)
+        self._table.setItem(row, 4, recursive_item)
 
     def _add_folder(self) -> None:
         path = QFileDialog.getExistingDirectory(
@@ -518,15 +575,48 @@ class SettingsDialog(QDialog):
         detected = detect_format(Path(path))
         format_id = detected.id if detected is not None else "ios_whisper_app"
         recursive = bool(detected.nest_one_level) if detected is not None else False
+        default_output_dir = infer_default_output_dir(
+            SourceSpec(id="watch", audio_dir=path, format_id=format_id)
+        ) or "transcriptions"
         self._add_row(
             {
                 "format_id": format_id,
                 "path": path,
                 "enabled": True,
                 "recursive": recursive,
+                "default_output_dir": default_output_dir,
             }
         )
         self._fit_watch_table_columns()
+
+    def _set_output_for_selected(self) -> None:
+        row = self._table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Set output", "Select a watch folder first.")
+            return
+        path_item = self._table.item(row, 2)
+        out_item = self._table.item(row, 3)
+        folder = path_item.text().strip() if path_item is not None else ""
+        current = out_item.text().strip() if out_item is not None else ""
+        start = str(self._resolved_watch_output(folder, current))
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Transcript output directory", start or str(Path.home())
+        )
+        if not chosen:
+            return
+        stored = (
+            serialize_output_dir_for_source(folder, Path(chosen))
+            if folder
+            else chosen
+        )
+        if out_item is None:
+            out_item = QTableWidgetItem(stored)
+            self._table.setItem(row, 3, out_item)
+        else:
+            out_item.setText(stored)
+        ## END if out_item is None....
+
+        out_item.setToolTip(str(self._resolved_watch_output(folder, stored)))
 
     def _remove_selected(self) -> None:
         row = self._table.currentRow()
@@ -593,7 +683,8 @@ class SettingsDialog(QDialog):
         for row in range(self._table.rowCount()):
             enabled_item = self._table.item(row, 0)
             path_item = self._table.item(row, 2)
-            recursive_item = self._table.item(row, 3)
+            output_item = self._table.item(row, 3)
+            recursive_item = self._table.item(row, 4)
             combo = self._table.cellWidget(row, 1)
             format_id = ""
             if isinstance(combo, QComboBox):
@@ -612,6 +703,9 @@ class SettingsDialog(QDialog):
                     "recursive": (
                         recursive_item is not None
                         and recursive_item.checkState() == Qt.CheckState.Checked
+                    ),
+                    "default_output_dir": (
+                        output_item.text().strip() if output_item is not None else ""
                     ),
                 }
             )
