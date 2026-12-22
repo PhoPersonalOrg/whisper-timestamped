@@ -1,5 +1,7 @@
 //! Human-friendly time formatting helpers.
 
+use chrono::Timelike;
+
 use crate::model::{Ts, naive_from_ts};
 
 pub fn duration(secs: f64) -> String {
@@ -29,11 +31,21 @@ pub fn fmt(ts: Ts, pattern: &str) -> String {
 }
 
 pub fn datetime(ts: Ts) -> String {
-    fmt(ts, "%Y-%m-%d %H:%M:%S")
+    format!("{} {}", fmt(ts, "%Y-%m-%d"), hms(ts))
+}
+
+pub fn hm(ts: Ts) -> String {
+    let dt = naive_from_ts(ts);
+    let (is_pm, h) = dt.hour12();
+    let suffix = if is_pm { 'p' } else { 'a' };
+    format!("{h}:{:02}{suffix}", dt.minute())
 }
 
 pub fn hms(ts: Ts) -> String {
-    fmt(ts, "%H:%M:%S")
+    let dt = naive_from_ts(ts);
+    let (is_pm, h) = dt.hour12();
+    let suffix = if is_pm { 'p' } else { 'a' };
+    format!("{h}:{:02}:{:02}{suffix}", dt.minute(), dt.second())
 }
 
 pub fn long_date(ts: Ts) -> String {
@@ -67,5 +79,22 @@ mod tests {
         assert_eq!(offset(3725.0), "+1:02:05");
         assert_eq!(offset(65.0), "+01:05");
         assert_eq!(human_bytes(2048), "2.0 KB");
+    }
+
+    #[test]
+    fn clock_12h() {
+        use chrono::NaiveDate;
+        use crate::model::ts_from_naive;
+
+        let ts = |h, m, s| {
+            ts_from_naive(NaiveDate::from_ymd_opt(2026, 12, 16).unwrap().and_hms_opt(h, m, s).unwrap())
+        };
+        assert_eq!(hm(ts(0, 0, 0)), "12:00a");
+        assert_eq!(hm(ts(6, 30, 5)), "6:30a");
+        assert_eq!(hm(ts(12, 0, 0)), "12:00p");
+        assert_eq!(hm(ts(22, 14, 59)), "10:14p");
+        assert_eq!(hms(ts(0, 5, 9)), "12:05:09a");
+        assert_eq!(hms(ts(13, 0, 0)), "1:00:00p");
+        assert_eq!(datetime(ts(22, 14, 5)), "2026-12-16 10:14:05p");
     }
 }

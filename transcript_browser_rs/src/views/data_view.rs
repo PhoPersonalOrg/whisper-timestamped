@@ -104,7 +104,7 @@ impl BrowserApp {
                                         let is_sel = selected == Some(id);
                                         let mut text = RichText::new(format!(
                                             "{}  {}  ({})",
-                                            timefmt::fmt(r.start, "%H:%M:%S"),
+                                            timefmt::hms(r.start),
                                             r.base,
                                             timefmt::duration(r.duration)
                                         ));
@@ -190,7 +190,7 @@ impl BrowserApp {
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(128.0).at_least(90.0))
+            .column(Column::initial(136.0).at_least(96.0))
             .column(Column::initial(62.0).at_least(40.0))
             .column(Column::initial(54.0).at_least(36.0))
             .column(Column::initial(44.0).at_least(30.0))
@@ -238,7 +238,11 @@ impl BrowserApp {
                     let r = self.store.get(id);
                     row.set_selected(selected == Some(id));
                     row.col(|ui| {
-                        ui.label(timefmt::fmt(r.start, "%Y-%m-%d %H:%M"));
+                        ui.label(format!(
+                            "{} {}",
+                            timefmt::fmt(r.start, "%Y-%m-%d"),
+                            timefmt::hm(r.start)
+                        ));
                     });
                     row.col(|ui| {
                         ui.label(timefmt::duration(r.duration));

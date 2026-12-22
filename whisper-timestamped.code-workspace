@@ -69,6 +69,13 @@
 					"command": "uv run --extra gui whisper_timestamped_gui"
 				},
 				{
+					"name": "Build & Launch Transcript Browser",
+					"tooltip": "Build and launch the Rust transcript browser (release)",
+					"color": "#4FC3F7",
+					"useVsCodeApi": false,
+					"command": "cargo run --manifest-path transcript_browser_rs/Cargo.toml --release"
+				},
+				{
 					"name": "⇥ Convert to File Spaces",
 					"color": "white",
 					"tooltip": "Convert tabs to spaces in the current file",

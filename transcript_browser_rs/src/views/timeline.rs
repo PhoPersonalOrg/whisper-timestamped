@@ -17,7 +17,7 @@ use crate::timefmt;
 
 pub const MAX_PPS: f64 = 400.0;
 const MAX_SPAN_S: f64 = 40.0 * 365.0 * 86_400.0;
-const GUTTER: f32 = 70.0;
+const GUTTER: f32 = 74.0;
 const DAY: f64 = 86_400.0;
 const TICK_STEPS: [f64; 18] = [
     1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0,
@@ -234,18 +234,22 @@ impl BrowserApp {
             }
         }
         if let Some(step) = major {
-            let fmt = if step < 60.0 { "%H:%M:%S" } else { "%H:%M" };
             let mut k = (t_top / step).ceil();
             while k * step <= t_bot {
                 let t = k * step;
                 let y = y_of(t);
                 if (t / DAY).fract().abs() > 1e-9 {
                     let hourly = (t / 3600.0).fract().abs() < 1e-9;
+                    let label = if step < 60.0 {
+                        timefmt::hms(t)
+                    } else {
+                        timefmt::hm(t)
+                    };
                     painter.hline(content.x_range(), y, Stroke::new(1.0, th.grid_major));
                     painter.text(
                         pos2(rect.left() + GUTTER - 6.0, y),
                         Align2::RIGHT_CENTER,
-                        timefmt::fmt(t, fmt),
+                        label,
                         FontId::monospace(10.5),
                         if hourly { th.label_strong } else { th.label },
                     );
@@ -390,7 +394,7 @@ impl BrowserApp {
             let clip = painter.with_clip_rect(vis.shrink2(vec2(4.0, 1.0)));
             let title = format!(
                 "{}  {}  ({})",
-                timefmt::fmt(r.start, "%H:%M"),
+                timefmt::hm(r.start),
                 r.base,
                 timefmt::duration(r.duration)
             );
@@ -534,14 +538,13 @@ impl BrowserApp {
                 p.y,
                 Stroke::new(1.0, th.hover.gamma_multiply(0.35)),
             );
-            let fmt = if pps >= 0.05 {
-                "%H:%M:%S"
+            let label = if pps >= 0.05 {
+                timefmt::hms(t)
             } else if day_px >= 10.0 {
-                "%a %H:%M"
+                format!("{} {}", timefmt::fmt(t, "%a"), timefmt::hm(t))
             } else {
-                "%Y-%m-%d"
+                timefmt::fmt(t, "%Y-%m-%d")
             };
-            let label = timefmt::fmt(t, fmt);
             let g = painter.layout_no_wrap(label, FontId::monospace(10.5), Color32::WHITE);
             let chip = Rect::from_min_size(
                 pos2(rect.left() + 2.0, p.y - g.size().y * 0.5 - 2.0),

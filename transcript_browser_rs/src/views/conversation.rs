@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use chrono::Timelike;
 use egui::text::LayoutJob;
 use egui::{
     Align2, Color32, FontId, Galley, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Vec2, pos2,
@@ -16,8 +17,8 @@ use crate::model::{RecordSummary, Transcript, naive_from_ts};
 use crate::store::RecordId;
 use crate::timefmt;
 
-const RAIL_X: f32 = 62.0;
-const BUBBLE_LEFT: f32 = 78.0;
+const RAIL_X: f32 = 68.0;
+const BUBBLE_LEFT: f32 = 84.0;
 const PAD: Vec2 = vec2(12.0, 7.0);
 const META_H: f32 = 14.0;
 const DIVIDER_H: f32 = 24.0;
@@ -124,28 +125,21 @@ fn build_layout(
     for (i, u) in t.utterances.iter().enumerate() {
         let abs = rec.start + u.start;
         let divider = match prev {
-            None => Some(format!(
-                "{} - {}",
-                timefmt::long_date(abs),
-                timefmt::fmt(abs, "%H:%M")
-            )),
+            None => Some(format!("{} - {}", timefmt::long_date(abs), timefmt::hm(abs))),
             Some((prev_end, prev_abs)) => {
                 let gap = u.start - prev_end;
                 let (d0, d1) = (naive_from_ts(prev_abs), naive_from_ts(abs));
                 if d0.date() != d1.date() {
-                    Some(format!(
-                        "{} - {}",
-                        timefmt::long_date(abs),
-                        timefmt::fmt(abs, "%H:%M")
-                    ))
+                    Some(format!("{} - {}", timefmt::long_date(abs), timefmt::hm(abs)))
                 } else if gap >= PAUSE_DIVIDER_S {
                     Some(format!(
                         "{}  -  {} pause",
-                        timefmt::fmt(abs, "%H:%M"),
+                        timefmt::hm(abs),
                         timefmt::duration(gap)
                     ))
-                } else if d0.format("%H").to_string() != d1.format("%H").to_string() {
-                    Some(timefmt::fmt(abs, "%H:00"))
+                } else if d0.hour() != d1.hour() {
+                    let (is_pm, h) = d1.hour12();
+                    Some(format!("{h}:00{}", if is_pm { 'p' } else { 'a' }))
                 } else {
                     None
                 }
