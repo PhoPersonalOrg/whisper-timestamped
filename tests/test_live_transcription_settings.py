@@ -10,7 +10,10 @@ from whisper_timestamped.live_backends import (
     resolve_live_backend_kind,
     _segments_from_timestamped_result,
 )
-from whisper_timestamped.mixins.live_whisper_transcription import LIVE_MODEL_CHOICES
+from whisper_timestamped.mixins.live_whisper_transcription import (
+    LIVE_MODEL_CHOICES,
+    LiveWhisperTranscriptionAppMixin,
+)
 
 
 class TestLiveModelChoices(unittest.TestCase):
@@ -154,6 +157,33 @@ class TestCreateLiveEngineDispatch(unittest.TestCase):
         tr.assert_called_once()
         self.assertEqual(len(segs), 1)
         self.assertEqual(segs[0].words[0].word, "hi")
+
+
+class TestTranscriptionModelStatus(unittest.TestCase):
+    def _stub(self):
+        stub = LiveWhisperTranscriptionAppMixin()
+        stub.init_LiveWhisperTranscriptionAppMixin()
+        stub.transcription_config = mock.Mock(model="cohere-transcribe-2-nano")
+        return stub
+
+    def test_not_loaded_by_default(self):
+        stub = self._stub()
+        self.assertEqual(stub._selected_transcription_model_name(), "cohere-transcribe-2-nano")
+        self.assertEqual(stub._transcription_model_status()[0], "Not loaded")
+
+    def test_loading_loaded_and_failed_states(self):
+        stub = self._stub()
+        stub._transcription_loading = True
+        self.assertEqual(stub._transcription_model_status()[0], "Loading")
+        stub._transcription_cancel_requested = True
+        self.assertEqual(stub._transcription_model_status()[0], "Cancelling")
+        stub._transcription_loading = False
+        stub._transcription_cancel_requested = False
+        stub.live_transcriber = object()
+        self.assertEqual(stub._transcription_model_status()[0], "Loaded")
+        stub.live_transcriber = None
+        stub._transcription_model_load_failed = True
+        self.assertEqual(stub._transcription_model_status()[0], "Load failed")
 
 
 if __name__ == "__main__":

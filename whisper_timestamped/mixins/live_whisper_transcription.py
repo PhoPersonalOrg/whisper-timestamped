@@ -94,6 +94,8 @@ class LiveWhisperTranscriptionAppMixin:
         self._transcription_cancel_requested = False
         self._transcription_start_thread: Optional[threading.Thread] = None
         self._pending_transcriber = None
+        self._transcription_model_load_failed = False
+        self.transcription_model_status_label = None
 
 
     def setup_LiveWhisperTranscriptionAppMixin(self):
@@ -134,7 +136,48 @@ class LiveWhisperTranscriptionAppMixin:
 
         # Refresh devices button
         ttk.Button(transcription_frame, text="Refresh", command=self.refresh_audio_devices).grid(row=1, column=3, padx=5, pady=(5, 0))
+
+        # Selected model and load status
+        self.transcription_model_status_label = ttk.Label(
+            transcription_frame,
+            text="Model: — (Not loaded)",
+            foreground="gray",
+        )
+        self.transcription_model_status_label.grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=(8, 0))
+        self._refresh_transcription_model_status()
         return transcription_frame
+
+    def _selected_transcription_model_name(self) -> str:
+        cfg = getattr(self, "transcription_config", None)
+        model = getattr(cfg, "model", None) if cfg is not None else None
+        model = (str(model).strip() if model else "")
+        return model or "—"
+
+    def _transcription_model_status(self) -> Tuple[str, str]:
+        """Return (status text, foreground color) for the selected model."""
+        if getattr(self, "_transcription_cancel_requested", False) and getattr(self, "_transcription_loading", False):
+            return "Cancelling", "red"
+        if getattr(self, "_transcription_loading", False):
+            return "Loading", "orange"
+        if getattr(self, "live_transcriber", None) is not None:
+            return "Loaded", "green"
+        if getattr(self, "_transcription_model_load_failed", False):
+            return "Load failed", "red"
+        return "Not loaded", "gray"
+
+    def _refresh_transcription_model_status(self) -> None:
+        """Update the model name and load-status line on the transcription GUI."""
+        label = getattr(self, "transcription_model_status_label", None)
+        if label is None:
+            return
+        status, color = self._transcription_model_status()
+        try:
+            label.config(
+                text=f"Model: {self._selected_transcription_model_name()} ({status})",
+                foreground=color,
+            )
+        except tk.TclError:
+            pass
 
 
 
@@ -337,6 +380,7 @@ class LiveWhisperTranscriptionAppMixin:
                 self.start_transcription_button.config(state="disabled")
                 self.stop_transcription_button.config(state="disabled")
                 self.transcription_settings_button.config(state="disabled")
+                self._refresh_transcription_model_status()
             except tk.TclError:
                 pass
         self.root.after(0, _update)
@@ -350,6 +394,8 @@ class LiveWhisperTranscriptionAppMixin:
             self.start_transcription_button.config(state="disabled")
             self.stop_transcription_button.config(state="normal")
             self.transcription_settings_button.config(state="disabled")
+            self._transcription_model_load_failed = False
+            self._refresh_transcription_model_status()
         except tk.TclError:
             pass
         self.update_log_display("Live transcription started", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -364,6 +410,9 @@ class LiveWhisperTranscriptionAppMixin:
             self.start_transcription_button.config(state="normal")
             self.stop_transcription_button.config(state="disabled")
             self.transcription_settings_button.config(state="normal")
+            if str(error) != "cancelled":
+                self._transcription_model_load_failed = True
+            self._refresh_transcription_model_status()
         except tk.TclError:
             pass
         if not silent:
@@ -482,6 +531,7 @@ class LiveWhisperTranscriptionAppMixin:
             self._transcription_loading = False
             self._transcription_cancel_requested = False
             self._transcription_start_thread = None
+            self._refresh_transcription_model_status()
 
 
     def _finalize_transcription_start_failure(self, error: Exception, silent: bool):
@@ -523,6 +573,7 @@ class LiveWhisperTranscriptionAppMixin:
 
         self._transcription_loading = True
         self._transcription_cancel_requested = False
+        self._transcription_model_load_failed = False
         self._set_transcription_ui_loading()
         self._transcription_start_thread = threading.Thread(target=self._start_live_transcription_worker, args=(silent, session_name, self.transcription_config.mic_device), daemon=True)
         self._transcription_start_thread.start()
@@ -541,6 +592,7 @@ class LiveWhisperTranscriptionAppMixin:
                 if not self._shutting_down:
                     self.transcription_status_label.config(text="Cancelling...", foreground="red")
                     self.stop_transcription_button.config(state="disabled")
+                    self._refresh_transcription_model_status()
             except tk.TclError:
                 pass
             return
@@ -562,6 +614,7 @@ class LiveWhisperTranscriptionAppMixin:
                     self.start_transcription_button.config(state="normal")
                     self.stop_transcription_button.config(state="disabled")
                     self.transcription_settings_button.config(state="normal")
+                    self._refresh_transcription_model_status()
             except tk.TclError:
                 pass
 
@@ -674,6 +727,7 @@ class LiveWhisperTranscriptionAppMixin:
             self.transcription_config.step_s = step_var.get()
             self.transcription_config.write_audio_wav = save_audio_var.get()
             self.save_transcription_settings()
+            self._refresh_transcription_model_status()
             settings_window.destroy()
 
         ttk.Button(button_frame, text="Save", command=save_settings).pack(side=tk.RIGHT, padx=(5, 0))
