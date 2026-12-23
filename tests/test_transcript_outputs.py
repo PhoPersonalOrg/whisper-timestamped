@@ -132,20 +132,20 @@ class TestFilelistMergeAndDiscovery(unittest.TestCase):
         previous = pd.DataFrame(
             {
                 "name": ["a.m4a", "b.m4a"],
-                "full_path": ["C:/audio/a.m4a", "C:/audio/b.m4a"],
-                "transcript_txt": ["C:/out/a.txt", ""],
+                "full_path": ["/audio/a.m4a", "/audio/b.m4a"],
+                "transcript_txt": ["/out/a.txt", ""],
                 "transcript_backend": ["crisperwhisper", ""],
             }
         )
         new_df = pd.DataFrame(
             {
                 "name": ["a.m4a", "b.m4a", "c.m4a"],
-                "full_path": ["C:/audio/a.m4a", "C:/audio/b.m4a", "C:/audio/c.m4a"],
+                "full_path": ["/audio/a.m4a", "/audio/b.m4a", "/audio/c.m4a"],
                 "size_mb": [1.0, 2.0, 3.0],
             }
         )
         merged = merge_transcript_status_columns(new_df, previous)
-        self.assertEqual(merged.at[0, "transcript_txt"], "C:/out/a.txt")
+        self.assertEqual(merged.at[0, "transcript_txt"], "/out/a.txt")
         self.assertEqual(merged.at[0, "transcript_backend"], "crisperwhisper")
         self.assertEqual(str(merged.at[1, "transcript_txt"]).strip(), "")
         self.assertEqual(str(merged.at[2, "transcript_txt"]).strip(), "")
@@ -155,18 +155,18 @@ class TestFilelistMergeAndDiscovery(unittest.TestCase):
         previous = pd.DataFrame(
             {
                 "name": ["keep.m4a"],
-                "full_path": ["C:/old/keep.m4a"],
-                "transcript_json": ["C:/out/keep.words.json"],
+                "full_path": ["/old/keep.m4a"],
+                "transcript_json": ["/out/keep.words.json"],
             }
         )
         new_df = pd.DataFrame(
             {
                 "name": ["keep.m4a"],
-                "full_path": ["C:/new/keep.m4a"],
+                "full_path": ["/new/keep.m4a"],
             }
         )
         merged = merge_transcript_status_columns(new_df, previous)
-        self.assertEqual(merged.at[0, "transcript_json"], "C:/out/keep.words.json")
+        self.assertEqual(merged.at[0, "transcript_json"], "/out/keep.words.json")
 
 
     def test_discover_row_from_csv_derived_output_dir(self):

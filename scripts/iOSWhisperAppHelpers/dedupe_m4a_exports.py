@@ -21,10 +21,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import DefaultDict, Dict, List, Optional, Tuple
 
+from whisper_timestamped.default_paths import whisper_app_root
+
 # Trailing " 2", " 3", ... before the extension (macOS/Windows copy naming).
 _EXPORT_SUFFIX_RE = re.compile(r"^(?P<base>.+?)(?: (?P<n>\d+))?$", re.IGNORECASE)
 
-DEFAULT_AUDIO_DIR = Path(r"H:\backups\2026-09-21_iPhone15Pro\WhisperApp\Audio")
+DEFAULT_AUDIO_DIR = whisper_app_root() / "Audio"
 
 
 @dataclass(frozen=True)

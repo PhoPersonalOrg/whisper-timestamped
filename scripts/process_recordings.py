@@ -2,12 +2,11 @@ import argparse
 import gc
 import json
 import os
-import re
 import signal
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 import torch
@@ -15,6 +14,7 @@ from whisper.utils import str2bool, optional_float, optional_int
 import whisper_timestamped as whisper
 from whisper_timestamped.transcribe import write_csv, flatten, remove_keys, get_vad_segments
 from whisper_timestamped.parse_video_filename import build_EDF_compatible_video_filename, parse_video_filename
+from whisper_timestamped.default_paths import default_model_path_root
 from whisper_timestamped.recording_formats import get_format, list_format_ids
 # from whisper_timestamped import remove_non_speech
 from whisper_timestamped.transcribe import remove_non_speech
@@ -37,6 +37,7 @@ from scripts.transcript_outputs import (
     promote_version_to_active,
     row_paths_for_version,
     write_params_sidecar,
+    host_path,
 )
 from scripts.transcribe_queue import (
     callback_row_index,
@@ -73,37 +74,6 @@ def _parse_video_extensions(value: str) -> List[str]:
         )
     return exts
 
-
-def _running_in_wsl() -> bool:
-    """True when running inside WSL (not native Windows or bare Linux)."""
-    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
-        return True
-    try:
-        with open("/proc/version", encoding="utf-8") as f:
-            return "microsoft" in f.read().lower()
-    except OSError:
-        return False
-
-
-def host_path(path: Union[str, Path]) -> Path:
-    """Map Windows drive paths ↔ WSL ``/mnt/<drive>/...`` for the current host.
-
-    Convert before ``.resolve()``. Unrelated paths are returned unchanged.
-    """
-    s = str(path).replace("\\", "/")
-    drive_m = re.match(r"^([A-Za-z]):/(.*)$", s)
-    if drive_m:
-        letter, rest = drive_m.group(1), drive_m.group(2)
-        if _running_in_wsl():
-            return Path(f"/mnt/{letter.lower()}/{rest}")
-        return Path(f"{letter}:/{rest}")
-
-    mnt_m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", s)
-    if mnt_m and sys.platform == "win32" and not _running_in_wsl():
-        letter, rest = mnt_m.group(1).upper(), mnt_m.group(2)
-        return Path(f"{letter}:/{rest}")
-
-    return Path(path)
 
 try:
     # Old whisper version # Before https://github.com/openai/whisper/commit/da600abd2b296a5450770b872c3765d0a5a5c769
@@ -435,7 +405,7 @@ def process_recordings(
     recordings_dir: Optional[Path] = None,
     output_dir=None,
     video_extensions=['.mp4', '.avi', '.mov', '.mkv', '.flv', '.wmv', '.m4v'],
-    model_path_root: Path = Path(r'F:\AITEMP\whisper_models'),
+    model_path_root: Optional[Path] = None,
     backend: str = "openai-whisper",
     model_name: str = None,
     crisper_mode: str = "verbatim",
@@ -595,6 +565,10 @@ def process_recordings(
             model_name = "cohere-transcribe-2-8bit"
         else:
             model_name = "medium.en"
+    if model_path_root is None:
+        model_path_root = default_model_path_root()
+    ## END if model_path_root is None....
+
     model_path_root = host_path(model_path_root).resolve()
     # CrisperWhisper / Cohere weights come from HuggingFace cache, not model_path_root.
     if backend not in _hf_backends:

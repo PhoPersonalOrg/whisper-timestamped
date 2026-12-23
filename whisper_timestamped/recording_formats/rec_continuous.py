@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from whisper_timestamped.default_paths import rec_continuous_dir
 from whisper_timestamped.recording_formats.base import (
     RecordingsFormat,
     utc_to_local_str,
@@ -17,8 +18,6 @@ _CAM_RE = re.compile(
     r"^CAM_(\d{4}-\d{2}-\d{2}T\d{6})$",
     re.IGNORECASE,
 )
-
-_DEFAULT_RECORDINGS_DIR = Path(r"H:/ScreenRecordings/REC_continuous_video_recorder")
 
 _EXTRA_COLUMNS = (
     "timing_sidecar",
@@ -63,7 +62,7 @@ class RecContinuousVideoRecorderFormat(RecordingsFormat):
     """CAM_* videos from continuous_video_recorder (debut-example and peers)."""
 
     def __init__(self) -> None:
-        root = _DEFAULT_RECORDINGS_DIR
+        root = rec_continuous_dir()
         super().__init__(
             id="rec_continuous_video_recorder",
             label="REC_continuous_video_recorder",

@@ -1,6 +1,6 @@
 # Running Via CLI
 
-Paths below use WSL (`/mnt/h/...`). Windows / `H:/...` also work — `host_path` remaps them.
+On WSL, paths below use `/mnt/h/...`. Windows / `H:/...` also work — `host_path` remaps them. Native macOS and Linux use POSIX defaults (Dropbox, `~/Movies`, `~/.cache/whisper`) and reject Windows drive-letter paths.
 
 ```bash
 ## 1) Build a filelist for a dated WhisperApp folder
@@ -30,6 +30,24 @@ uv run python scripts/process_recordings.py --format ios_whisper_app
 uv run python scripts/process_recordings.py \
   --format voice_memos \
   --filelist "/mnt/h/backups/2026-09-21_iPhone15Pro/VoiceMemos/filelists/2026-09-29_voicememos_audio_file_list.csv"
+```
+
+macOS / Linux examples (Just Press Record lives under Dropbox Audio Recordings on this layout):
+
+```bash
+uv run python scripts/process_recordings.py \
+  --format just_press_record \
+  --recordings_dir "$HOME/Dropbox (Personal)/Databases/Audio Recordings" \
+  --video_extensions ".m4a,.caf" \
+  --output_dir "$HOME/Dropbox (Personal)/Databases/Audio Recordings/TRANSCRIPTIONS"
+
+uv run python scripts/process_recordings.py \
+  --format rec_continuous_video_recorder \
+  --recordings_dir "$HOME/Movies/REC_continuous_video_recorder" \
+  --output_dir "$HOME/Movies/REC_continuous_video_recorder/transcriptions"
+
+## Format defaults only — no H:/ or F:/ paths on native macOS/Linux
+uv run python scripts/process_recordings.py --format just_press_record
 ```
 
 ### `process_recordings.py` flags
@@ -96,6 +114,8 @@ Index several recordings folders (different formats or the same format) via a po
 ```
 
 `default_output_dir` is per-source (relative to `audio_dir`, or absolute). It wins over Settings → Default output dir; Settings is only a fallback when the field is empty. Opening a config / Scan All with `--write-back` infers missing values from existing transcript folders on disk.
+
+On native macOS/Linux, put POSIX paths in `.arm.config` (for example `$HOME/Dropbox (Personal)/Databases/Audio Recordings` or `$HOME/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/raw_audio`). Drive-letter paths such as `H:/...` are rejected.
 
 ```bash
 ## Scan every enabled source (writes per-source filelist CSVs)

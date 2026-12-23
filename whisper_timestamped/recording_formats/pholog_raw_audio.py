@@ -9,13 +9,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo
 
+from whisper_timestamped.default_paths import pholog_raw_audio_dir
 from whisper_timestamped.recording_formats.base import RecordingsFormat
 
 _AUDIO_STEM_RE = re.compile(r"^(\d{8}_\d{6})_audio$", re.IGNORECASE)
-
-_DEFAULT_RECORDINGS_DIR = Path(
-    r"E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/raw_audio"
-)
 
 _EXTRA_COLUMNS = (
     "audio_sidecar",
@@ -85,7 +82,7 @@ class PhoLogRawAudioFormat(RecordingsFormat):
     """``{YYYYMMDD_HHMMSS}_audio.wav`` from PhoLogToLabStreamingLayer raw_audio."""
 
     def __init__(self) -> None:
-        root = _DEFAULT_RECORDINGS_DIR
+        root = pholog_raw_audio_dir()
         super().__init__(
             id="pholog_raw_audio",
             label="PhoLog raw_audio",

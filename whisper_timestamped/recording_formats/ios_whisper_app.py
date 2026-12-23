@@ -7,9 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from whisper_timestamped.default_paths import whisper_app_root
 from whisper_timestamped.recording_formats.base import RecordingsFormat
-
-_IPHONE_BACKUP_ROOT = Path(r"H:/backups/2026-09-21_iPhone15Pro")
 
 # Recording_YYYY-MM-DD_HHMM[ N].(m4a|caf) — device-local wall clock (minute precision).
 _RECORDING_RE = re.compile(r"^Recording_(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(?: \d+)?$")
@@ -29,7 +28,7 @@ def parse_ios_whisper_app_filename(path: Path) -> Optional[datetime]:
 
 class IOSWhisperAppFormat(RecordingsFormat):
     def __init__(self) -> None:
-        root = _IPHONE_BACKUP_ROOT / "WhisperApp"
+        root = whisper_app_root()
         super().__init__(
             id="ios_whisper_app",
             label="iOSWhisperApp",

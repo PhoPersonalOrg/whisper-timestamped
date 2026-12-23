@@ -90,24 +90,29 @@ def transcript_status_columns() -> List[str]:
 
 
 def _running_in_wsl() -> bool:
-    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
-        return True
-    try:
-        with open("/proc/version", encoding="utf-8") as f:
-            return "microsoft" in f.read().lower()
-    except OSError:
-        return False
+    from whisper_timestamped.default_paths import running_in_wsl
+
+    return running_in_wsl()
 
 
 def host_path(path: Union[str, Path]) -> Path:
-    """Map Windows drive paths ↔ WSL ``/mnt/<drive>/...`` for the current host."""
+    """Map Windows drive paths ↔ WSL ``/mnt/<drive>/...`` for the current host.
+
+    Native macOS/Linux reject drive-letter paths so they cannot resolve under cwd.
+    """
     s = str(path).replace("\\", "/")
     drive_m = re.match(r"^([A-Za-z]):/(.*)$", s)
     if drive_m:
         letter, rest = drive_m.group(1), drive_m.group(2)
         if _running_in_wsl():
             return Path(f"/mnt/{letter.lower()}/{rest}")
-        return Path(f"{letter}:/{rest}")
+        if sys.platform == "win32":
+            return Path(f"{letter}:/{rest}")
+        raise ValueError(
+            f"Windows drive path {path!r} is not valid on this platform; "
+            "use a POSIX absolute path"
+        )
+    ## END if drive-letter path....
 
     mnt_m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", s)
     if mnt_m and sys.platform == "win32" and not _running_in_wsl():

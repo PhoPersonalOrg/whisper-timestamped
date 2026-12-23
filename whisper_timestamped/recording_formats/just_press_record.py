@@ -6,9 +6,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
 
+from whisper_timestamped.default_paths import (
+    jpr_filelists_dir,
+    jpr_output_dir,
+    jpr_recordings_dir,
+)
 from whisper_timestamped.recording_formats.base import RecordingsFormat
-
-_IPHONE_BACKUP_ROOT = Path(r"H:/backups/2026-09-21_iPhone15Pro")
 
 
 def parse_just_press_record_path(path: Path) -> Optional[Tuple[str, str]]:
@@ -36,15 +39,14 @@ def parse_just_press_record_path(path: Path) -> Optional[Tuple[str, str]]:
 
 class JustPressRecordFormat(RecordingsFormat):
     def __init__(self) -> None:
-        root = _IPHONE_BACKUP_ROOT / "Just Press Record"
         super().__init__(
             id="just_press_record",
             label="Just Press Record",
             media_extensions=(".m4a", ".caf"),
             input_mode="filelist",
-            default_recordings_dir=root,
-            default_output_dir=root / "transcriptions",
-            default_filelists_dir=root / "filelists",
+            default_recordings_dir=jpr_recordings_dir(),
+            default_output_dir=jpr_output_dir(),
+            default_filelists_dir=jpr_filelists_dir(),
             filelist_name_prefix="jpr_audio",
             nest_one_level=True,
         )

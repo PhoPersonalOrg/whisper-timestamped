@@ -10,6 +10,8 @@ import threading
 import time
 import logging
 
+from whisper_timestamped.default_paths import live_transcripts_dir
+
 try:
     import sounddevice as sd
     AUDIO_AVAILABLE = True
@@ -19,7 +21,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-_WHISPER_LIVE_TRANSCRIPTS_DIR_RAW = Path(r"E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/live_transcripts")
+_WHISPER_LIVE_TRANSCRIPTS_DIR_RAW = live_transcripts_dir()
 _resolved_whisper_live_transcripts_dir: Optional[Path] = None
 
 

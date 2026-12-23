@@ -10,9 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from whisper_timestamped.default_paths import voice_memos_root
 from whisper_timestamped.recording_formats.base import RecordingsFormat
-
-_IPHONE_BACKUP_ROOT = Path(r"H:/backups/2026-09-21_iPhone15Pro")
 
 # Core Data / Apple epoch: 2001-01-01 UTC → Unix seconds.
 _APPLE_EPOCH_UNIX = 978307200
@@ -243,7 +242,7 @@ def _ffprobe_encoder(path: Path) -> str:
 
 class VoiceMemosFormat(RecordingsFormat):
     def __init__(self) -> None:
-        root = _IPHONE_BACKUP_ROOT / "VoiceMemos"
+        root = voice_memos_root()
         super().__init__(
             id="voice_memos",
             label="Apple VoiceMemos",

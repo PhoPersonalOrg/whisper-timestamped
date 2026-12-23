@@ -162,39 +162,180 @@ pub fn roots_from_arm_config(path: &Path) -> Result<Vec<ScanRoot>, String> {
     Ok(roots)
 }
 
+fn running_in_wsl() -> bool {
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
+        return true;
+    }
+    std::fs::read_to_string("/proc/version")
+        .map(|s| s.to_ascii_lowercase().contains("microsoft"))
+        .unwrap_or(false)
+}
+
+fn uses_windows_drive_defaults() -> bool {
+    cfg!(windows) || running_in_wsl()
+}
+
+fn home_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .map(|u| u.home_dir().to_path_buf())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn first_existing(candidates: &[PathBuf]) -> PathBuf {
+    for candidate in candidates {
+        if candidate.exists() {
+            return candidate.clone();
+        }
+    }
+    candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn dropbox_databases_root() -> PathBuf {
+    if uses_windows_drive_defaults() {
+        return PathBuf::from("E:/Dropbox (Personal)/Databases");
+    }
+    let home = home_dir();
+    let mut candidates = vec![
+        home.join("Dropbox (Personal)").join("Databases"),
+        home.join("Dropbox").join("Databases"),
+    ];
+    if cfg!(target_os = "linux") {
+        candidates.push(home.join("Recordings"));
+    }
+    first_existing(&candidates)
+}
+
+fn audio_recordings_root() -> PathBuf {
+    if let Some(raw) = std::env::var_os("WHISPER_AUDIO_RECORDINGS_ROOT") {
+        return PathBuf::from(raw);
+    }
+    if uses_windows_drive_defaults() {
+        return PathBuf::from("H:/backups/2026-09-21_iPhone15Pro/Just Press Record");
+    }
+    let home = home_dir();
+    let mut candidates = vec![
+        dropbox_databases_root().join("Audio Recordings"),
+        home.join("Dropbox (Personal)")
+            .join("Databases")
+            .join("Audio Recordings"),
+        home.join("Dropbox").join("Databases").join("Audio Recordings"),
+    ];
+    if cfg!(target_os = "linux") {
+        candidates.push(home.join("Recordings").join("Audio Recordings"));
+    }
+    first_existing(&candidates)
+}
+
+fn iphone_backup_root() -> PathBuf {
+    if let Some(raw) = std::env::var_os("WHISPER_IPHONE_BACKUP_ROOT") {
+        return PathBuf::from(raw);
+    }
+    if uses_windows_drive_defaults() {
+        return PathBuf::from("H:/backups/2026-09-21_iPhone15Pro");
+    }
+    audio_recordings_root()
+}
+
+fn posix_iphone_layout_override() -> bool {
+    !uses_windows_drive_defaults() && std::env::var_os("WHISPER_IPHONE_BACKUP_ROOT").is_some()
+}
+
+fn jpr_recordings_dir() -> PathBuf {
+    if uses_windows_drive_defaults() || posix_iphone_layout_override() {
+        return iphone_backup_root().join("Just Press Record");
+    }
+    audio_recordings_root()
+}
+
+fn jpr_output_dir() -> PathBuf {
+    let root = jpr_recordings_dir();
+    if uses_windows_drive_defaults() || posix_iphone_layout_override() {
+        return root.join("transcriptions");
+    }
+    let existing = root.join("TRANSCRIPTIONS");
+    if existing.is_dir() {
+        return existing;
+    }
+    root.join("transcriptions")
+}
+
+fn whisper_app_root() -> PathBuf {
+    if uses_windows_drive_defaults() || posix_iphone_layout_override() {
+        return iphone_backup_root().join("WhisperApp");
+    }
+    audio_recordings_root().join("WhisperApp")
+}
+
+fn voice_memos_root() -> PathBuf {
+    if uses_windows_drive_defaults() || posix_iphone_layout_override() {
+        return iphone_backup_root().join("VoiceMemos");
+    }
+    audio_recordings_root().join("VoiceMemos")
+}
+
+fn rec_continuous_dir() -> PathBuf {
+    if uses_windows_drive_defaults() {
+        return PathBuf::from("H:/ScreenRecordings/REC_continuous_video_recorder");
+    }
+    let home = home_dir();
+    let mut candidates = vec![home.join("Movies").join("REC_continuous_video_recorder")];
+    if cfg!(target_os = "linux") {
+        candidates.push(home.join("Videos").join("REC_continuous_video_recorder"));
+        candidates.push(home.join("Recordings").join("REC_continuous_video_recorder"));
+    }
+    first_existing(&candidates)
+}
+
+fn pholog_raw_audio_dir() -> PathBuf {
+    if uses_windows_drive_defaults() {
+        return PathBuf::from(
+            "E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/raw_audio",
+        );
+    }
+    dropbox_databases_root()
+        .join("UnparsedData")
+        .join("PhoLogToLabStreamingLayer_logs")
+        .join("raw_audio")
+}
+
 /// Default output folders of the formats in `whisper_timestamped/recording_formats`
 /// that exist on this machine.
 pub fn known_format_default_roots() -> Vec<ScanRoot> {
-    let iphone = Path::new("H:/backups/2026-09-21_iPhone15Pro");
+    let voice = voice_memos_root();
+    let whisper = whisper_app_root();
+    let jpr = jpr_recordings_dir();
+    let pholog = pholog_raw_audio_dir();
+    let rec = rec_continuous_dir();
     let defaults: [(&str, PathBuf, PathBuf); 5] = [
         (
             "voice_memos",
-            iphone.join("VoiceMemos/transcriptions"),
-            iphone.join("VoiceMemos/audio"),
+            voice.join("transcriptions"),
+            voice.join("audio"),
         ),
         (
             "ios_whisper_app",
-            iphone.join("WhisperApp/transcriptions"),
-            iphone.join("WhisperApp/Audio/ACTIVE"),
+            whisper.join("transcriptions"),
+            whisper.join("Audio").join("ACTIVE"),
         ),
         (
             "just_press_record",
-            iphone.join("Just Press Record/transcriptions"),
-            iphone.join("Just Press Record"),
+            jpr_output_dir(),
+            jpr,
         ),
         (
             "pholog_raw_audio",
-            PathBuf::from(
-                "E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/raw_audio/transcriptions",
-            ),
-            PathBuf::from(
-                "E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/raw_audio",
-            ),
+            pholog.join("transcriptions"),
+            pholog,
         ),
         (
             "rec_continuous_video_recorder",
-            PathBuf::from("H:/ScreenRecordings/REC_continuous_video_recorder/transcriptions"),
-            PathBuf::from("H:/ScreenRecordings/REC_continuous_video_recorder"),
+            rec.join("transcriptions"),
+            rec,
         ),
     ];
     defaults

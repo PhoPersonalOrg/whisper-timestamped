@@ -25,6 +25,11 @@ import logging
 
 from phopylslhelper.general_helpers import unwrap_single_element_listlike_if_needed, readable_dt_str, from_readable_dt_str, localize_datetime_to_timezone, tz_UTC, tz_Eastern, _default_tz
 from phopylslhelper.easy_time_sync import EasyTimeSyncParsingMixin
+from whisper_timestamped.default_paths import (
+    live_eyetracker_vr_dir,
+    live_transcripts_dir,
+    pholog_logs_dir,
+)
 from whisper_timestamped.mixins.live_whisper_transcription import LiveWhisperTranscriptionAppMixin
 
 # Import the live transcription components
@@ -43,13 +48,13 @@ logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
 
-_default_xdf_folder = Path(r'E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs').resolve()
+_default_xdf_folder = pholog_logs_dir().resolve()
 # _default_xdf_folder = Path('/media/halechr/MAX/cloud/University of Michigan Dropbox/Pho Hale/Personal/LabRecordedTextLog').resolve() ## Lab computer
 
-whisper_audio_out_dir: Path = Path("L:/ScreenRecordings/EyeTrackerVR_Recordings/audio").resolve()
-whisper_transcripts_dir: Path = Path("L:/ScreenRecordings/EyeTrackerVR_Recordings/transcriptions").resolve()
+whisper_audio_out_dir: Path = (live_eyetracker_vr_dir() / "audio").resolve()
+whisper_transcripts_dir: Path = (live_eyetracker_vr_dir() / "transcriptions").resolve()
 whisper_lsl_converted_transcripts_dir: Path = whisper_transcripts_dir.joinpath('LSL_Converted').resolve()
-whisper_live_transcripts_dir: Path = Path("E:/Dropbox (Personal)/Databases/UnparsedData/PhoLogToLabStreamingLayer_logs/live_transcripts").resolve()
+whisper_live_transcripts_dir: Path = live_transcripts_dir().resolve()
 
 
 ####################################################################

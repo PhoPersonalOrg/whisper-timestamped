@@ -9,6 +9,7 @@ import mne
 from datetime import datetime, timedelta
 from pathlib import Path
 import json
+from whisper_timestamped.default_paths import eyetracker_vr_dir
 from whisper_timestamped.parse_video_filename import parse_video_filename
 from typing import List, Dict, Tuple, Optional, Union
 # from process_recordings import find_extant_output_files, write_results, process_recordings
@@ -332,7 +333,7 @@ if __name__ == "__main__":
     # video_filename = sys.argv[3] if len(sys.argv) > 3 else None
     if recordings_dir is None:
         ## try default    
-        recordings_dir = Path(r"M:\ScreenRecordings\EyeTrackerVR_Recordings").resolve()
+        recordings_dir = eyetracker_vr_dir().resolve()
         
     try:
         # Define the recordings directory
